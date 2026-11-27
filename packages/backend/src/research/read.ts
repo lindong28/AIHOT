@@ -52,13 +52,13 @@ const FROM = sql`FROM research_documents d
   ) account ON true`;
 const VISIBLE = sql`NOT coalesce(policy.denied,false)`;
 const READABLE = sql`NOT coalesce(policy.restricted,false) AND NOT d.discarded`;
+const bodyColumns = sql`CASE WHEN ${READABLE} THEN d.body_text END AS body_text,
+  CASE WHEN ${READABLE} THEN d.body_json_text END AS body_json_text`;
 const COLUMNS = sql`d.id,d.identity_key,d.article_id,d.run_id,d.material_version,d.source_id,d.url,d.title,d.author,d.language,d.title_json,d.author_json,
   reading.reading_url,
   d.published_at,d.discovered_at,d.sort_at,d.first_indexed_at,d.updated_at,d.revision,d.content_hash,d.discarded,
   coalesce(account.id,d.source_id) AS account_id,coalesce(policy.restricted,false) AS restricted,
   p.title AS generated_title,p.summary,coalesce(p.selected,false) AS selected,
-  CASE WHEN ${READABLE} THEN d.body_text END AS body_text,
-  CASE WHEN ${READABLE} THEN d.body_json_text END AS body_json_text,
   CASE WHEN ${READABLE} THEN (nullif(d.body_text,'') IS NOT NULL OR nullif(d.body_html,'') IS NOT NULL
     OR d.body_json_text NOT IN ('""','null') OR d.body_json_html NOT IN ('""','null')) ELSE false END AS has_body`;
 // Conservative snapshot marker: also changes for unrelated database writes, but never hides a
@@ -96,8 +96,15 @@ async function researchScope(db: Db, input: ResearchQuery) {
   const queryInfo = {sourceIds,timeField,from:input.from??null,to:input.to??null,q:input.q??null,selected:input.selected??null};
   const time = timeField==="published" ? sql`d.published_at` : timeField==="discovered" ? sql`d.discovered_at` : timeField==="updated" ? sql`d.updated_at` : sql`coalesce(d.published_at,d.discovered_at)`;
   const order = timeField==="effective" ? sql`d.sort_at` : time;
-  const filters = sql`AND ${order} IS NOT NULL
-    ${sourceIds !== null ? sql`AND coalesce(account.id,d.source_id)=ANY(${sql.array(sourceIds)}::text[])` : sql``}
+  // A resolved account can only own native records or records from the two legacy feeds.
+  // Restrict the indexed base table before policy and publication joins. The exact owner
+  // check below still handles ambiguous names and requests for an archive feed itself.
+  const sourceFilter = sourceIds === null ? sql`` : sql`
+    AND d.source_id=ANY(${sql.array([...new Set([...sourceIds, ...LEGACY_WECHAT_SOURCES])])}::text[])
+    AND (d.source_id=ANY(${sql.array(sourceIds)}::text[]) OR btrim(d.author) IN
+      (SELECT s.name FROM sources s WHERE s.kind='mp_account' AND s.id=ANY(${sql.array(sourceIds)}::text[])))
+    AND coalesce(account.id,d.source_id)=ANY(${sql.array(sourceIds)}::text[])`;
+  const filters = sql`AND ${order} IS NOT NULL ${sourceFilter}
     ${input.from ? sql`AND ${time}>=${input.from}::text::timestamptz` : sql``}
     ${input.to ? sql`AND ${time}<${input.to}::text::timestamptz` : sql``}
     ${input.selected !== undefined ? sql`AND coalesce(p.selected,false)=${input.selected}` : sql``}`;
@@ -117,7 +124,7 @@ export async function listArticles(db: Db, input: ResearchQuery, key: string) {
       OR lower(coalesce(d.body_json_text,'')) LIKE ${like(JSON.stringify(term).slice(1,-1))})))`, sql``);
   // Explicit text casts preserve PostgreSQL microseconds: the driver's timestamp serializer uses
   // JS Date (milliseconds), which can omit an identity created just before the first page.
-  const rows = await db`SELECT ${COLUMNS},${order}::text AS sort_cursor ${FROM} WHERE ${VISIBLE} AND d.first_indexed_at<=${until}::text::timestamptz
+  const rows = await db`SELECT ${COLUMNS},${terms.length ? sql`${bodyColumns},` : sql``}${order}::text AS sort_cursor ${FROM} WHERE ${VISIBLE} AND d.first_indexed_at<=${until}::text::timestamptz
     ${filters}
     ${condition} ${cursor ? sql`AND (${order},d.id)<(${cursor.after}::text::timestamptz,${cursor.id})` : sql``}
     ORDER BY ${order} DESC,d.id DESC LIMIT ${input.limit + 1}`;
@@ -208,7 +215,7 @@ export async function listSources(db: Db, input: { q?: string; kind?: string; li
     nextCursor:rows.length>input.limit ? encode({query,until,stamp:cursor?.stamp??currentStamp,after:"",id:items.at(-1)!.id},key):null};
 }
 export async function readArticle(db: Db, id: string) {
-  const [r] = await db`SELECT ${COLUMNS},CASE WHEN ${READABLE} THEN d.body_html END AS body_html,
+  const [r] = await db`SELECT ${COLUMNS},${bodyColumns},CASE WHEN ${READABLE} THEN d.body_html END AS body_html,
     CASE WHEN ${READABLE} THEN d.body_json_html END AS body_json_html
     ${FROM} WHERE ${VISIBLE} AND (d.id=${id} OR d.article_id=${id}) LIMIT 1`;
   if (!r) return null;

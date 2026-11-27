@@ -104,6 +104,21 @@ test("HTTP source → pages → full body covers native, both archives and raw-o
   const resolved=await get(`/articles/resolve?url=${encodeURIComponent(raw.url+"&utm_source=agent")}`);
   assert.equal(resolved.data.id,raw.doc);
 });
+test("ambiguous legacy authors remain in their feed when accounts or combined sources are selected",async()=>{
+  const feed = "archive-radar-wx-mp2rss";
+  const duplicate = source + "-duplicate";
+  const legacy = await article({source:feed,author:"  " + author + "  "});
+  const path = (ids:string[]) => "/articles?" + new URLSearchParams(ids.map(id=>["source",id])).toString();
+  const owns = async(ids:string[]) => (await get(path(ids))).data.items.some((item:any)=>item.id===legacy.doc);
+  assert.ok(await owns([source]));
+  await sql`INSERT INTO sources(id,name,kind) VALUES(${duplicate},${author},'mp_account')`;
+  try {
+    assert.equal(await owns([source,duplicate]),false);
+    assert.ok(await owns([feed,source]));
+  } finally {
+    await sql`DELETE FROM sources WHERE id=${duplicate}`;
+  }
+});
 test("full tail search, literal terms, date boundaries, invalid filters and no silent truncation",async()=>{
   const body="正文".repeat(8000)+"独有尾部关键词 %_",a=await article({body,date:"2026-01-10T00:00:00Z"});
   const found=await get(`/articles?source=${source}&q=${encodeURIComponent("独有尾部关键词 %_")}&from=2026-01-10T00:00:00Z&to=2026-01-11T00:00:00Z`);
