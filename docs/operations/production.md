@@ -156,6 +156,22 @@ sudo -n -u postgres psql -X -d aihot -v ON_ERROR_STOP=1 -P pager=off < scripts/s
 
 外部故障通知的责任与待办见[根 README 服务章节](../../README.md#服务)。当前 systemd 重启、后台状态和日志不能替代外部通知；原有服务告警继续保留。
 
+### 从个人 Orchestrator 观察日报
+
+在持有本仓已审版本、能通过已有 SSH 身份读取正式库的采集主机上，使用个人实例的采集器定期运行下面的命令。标准输出是一份 JSON，可直接作为该实例日报工作流推送程序的标准输入。采集器须在查询成功后才提交快照，启用管道时设置 `pipefail`。数据库不可达或查询超时会以非零状态退出。无需改动腾讯云上的日报 worker、发刊时间或重试策略。
+
+```bash
+ssh -o BatchMode=yes -o ConnectTimeout=10 tencent-webserver-china \
+  'sudo -n -u postgres psql -XqAtw -d aihot -v ON_ERROR_STOP=1 -v public_origin=https://news.aiplanet.live' \
+  < scripts/daily-workflow-observations.sql
+```
+
+在数据库主机上也可直接运行上述 `psql` 命令并重定向同一文件。已配置受限数据库角色的实例可用其既有连接，所需权限是读取 `reports`、`job_runs`、`receipts`、`receipt_attempts`、`receipt_reviews` 与 `pgboss.job`。自建站点只填写可信 HTTPS 站点源，不传 `public_origin` 时省略阅读链接。查询在单个只读事务内完成，不读取新闻正文、模型原文或用户凭据。
+
+`key` 是按北京时间 08:00 应出的日报日期，`at` 是该期业务证据的 UTC 时间，`observed_at` 是本次取数时间。默认返回截至本次取数最近 180 个应出日，起点不会早于首个已存日报或首次日报运行。回补更早的历史时给同一命令的 psql 加 `-v through_date=YYYY-MM-DD`，该窗口含指定截止日期。每个快照包含已发、空期、确认失败后出刊以及应出未出的期次。发布以原站已存日报为准。实际失败单独标出，其余未交期在 08:00–10:00 处于等待窗口，过 10:00 依原站告警口径标记逾期。通用补跑失败只有能关联到具体期次才计入该期，后台历史清理后的已知运行次数可能是下限。
+
+`attempts` 统计日报导读的源端模型派发。来源明确拒绝的请求不计派发，存在结果未明、在途或遗失的尝试时返回 `null`。来源表按独立模型尝试计费，同一请求 UUID 的传输重发和排程重试不会另计。以 USD 且有定价依据的全部尝试才能给出总额，其中含估算时标为 `estimated`。已对账确认不计费的尝试记为零。缺币种、价格或历史明细时总额为 `null`，摘要保留已知小计与覆盖数。导读无候选且没有调用的原始模型空期为零；早于日报的采集、评分和事件归组属于其他工作流。供应商内部路由与个人 Gateway 的账单独立核对。
+
 ## 个人 Gateway 与代理隧道
 
 以下命令在 **Mac Studio 本仓 checkout** 执行，按需要选一个动作：
