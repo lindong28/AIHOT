@@ -11,7 +11,7 @@ import { config } from "../config.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
 import { GatewayResponseError, imageRequestRejected, safeGatewayFailure } from "./gateway-error.ts";
 import { receiptOutcome, recordReceiptOutcome } from "./receipt-review.ts";
-import { loadReconsideration, consumeReconsideration } from "./reconsideration.ts";
+import { loadReconsideration, recordReconsiderationSend } from "./reconsideration.ts";
 
 export class BudgetExceededError extends Error {
   readonly service: string;
@@ -171,9 +171,10 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
   const claimed = await sql.begin(async (tx) => {
     // Serialise budget checks per service so concurrent workers cannot overshoot.
     await tx`SELECT pg_advisory_xact_lock(hashtext(${"budget:" + req.service}))`;
-    const reconsideration = await loadReconsideration(tx, req).catch(e => {
+    const authorization = await loadReconsideration(tx, req, logicalKey).catch(e => {
       throw new ReceiptRecoveryStoppedError(0, String(e));
     });
+    const reconsideration = authorization?.ordinaryScoreVote ? null : authorization;
     let imageParentKey: string | undefined;
     if (req.imageFallbackFrom) {
       const from = req.imageFallbackFrom;
@@ -206,12 +207,18 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
     const [existing] = await tx<(ReceiptRow & { attempts: number; request_id: string | null; retry_after: Date | null; recovery_exhausted: boolean })[]>`
       SELECT id, status, response, created_at, updated_at, attempts, request_id, retry_after, recovery_exhausted
       FROM receipts WHERE logical_key = ${logicalKey} FOR UPDATE`;
+    if (authorization?.reuseOnly && !existing) throw new ReceiptRecoveryStoppedError(authorization.ref.receiptId, 'score peer no longer available');
     if (existing) {
       const [current] = await tx`SELECT a.*,v.disposition,v.outcome,
         EXISTS (SELECT 1 FROM receipt_attempts p WHERE p.receipt_id=a.receipt_id AND p.output_validation_error IS NOT NULL) AS output_retry
         FROM receipt_attempts a
         LEFT JOIN receipt_reviews v ON v.receipt_id=a.receipt_id AND v.attempt=a.attempt
         WHERE a.receipt_id=${existing.id} AND a.attempt=${existing.attempts}`;
+      // Output validation may invalidate a previously observed peer while this request waits for its row lock.
+      if (authorization?.ordinaryScoreVote && (!['received','completed'].includes(existing.status) || !current
+        || current.output_validation_error || (existing.response ?? current.response) == null)) {
+        throw new ReceiptRecoveryStoppedError(existing.id, 'score peer no longer reusable');
+      }
       const [recovered] = await tx`SELECT 1 FROM receipt_recoveries WHERE receipt_id=${existing.id} AND original_attempt=${existing.attempts} AND state='recovered'`;
       const known = receiptOutcome(current?.error_details, current?.error ?? null, current?.response ?? existing.response);
       const reconsider = known === 'invalid_request' && reconsideration && !reconsideration.grant.consumed
@@ -269,7 +276,7 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
           request_id = ${req.gatewayRequestId ?? null}, request = ${tx.json((req.requestSummary ?? {}) as never)}, retry_after=NULL, updated_at = now()
         WHERE id = ${existing.id} RETURNING attempts`;
       const attemptId = await startAttempt(tx, existing.id, r!.attempts, req, !!current?.output_retry);
-      if (reconsideration) await consumeReconsideration(tx, reconsideration, { receiptId: existing.id, attempt: r!.attempts, requestId: req.gatewayRequestId ?? null, logicalKey });
+      if (reconsideration) await recordReconsiderationSend(tx, reconsideration, { receiptId: existing.id, attempt: r!.attempts, requestId: req.gatewayRequestId ?? null, logicalKey });
       return { kind: "call" as const, id: existing.id, attemptId, requestId: req.gatewayRequestId, outputRetry: !!current?.output_retry };
     }
     if (continuationLimit !== undefined && continuationLimit < 1) throw new ReceiptRecoveryStoppedError(Number(corrections[0]?.receipt_id), 'correction generation allowance exhausted');
@@ -281,7 +288,7 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
               ${tx.json((req.requestSummary ?? {}) as never)}, ${req.gatewayRequestId ?? null}, 1)
       RETURNING id`;
     const attemptId = await startAttempt(tx, row!.id, 1, req);
-    if (reconsideration) await consumeReconsideration(tx, reconsideration, { receiptId: row!.id, attempt: 1, requestId: req.gatewayRequestId ?? null, logicalKey });
+    if (authorization) await recordReconsiderationSend(tx, authorization, { receiptId: row!.id, attempt: 1, requestId: req.gatewayRequestId ?? null, logicalKey });
     return { kind: "call" as const, id: row!.id, attemptId, requestId: req.gatewayRequestId, outputRetry: false };
   });
 

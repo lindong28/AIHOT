@@ -5,7 +5,7 @@ import { sha256 } from "../lib/ids.ts";
 import { loadPreparation, storePreparation } from "../backfill/history-input.ts";
 import { recoverTask, reportReceiptTarget, type Receipt } from "./receipt-recovery.ts";
 import { contentPolicyRejected, safeGatewayFailure } from "../providers/gateway-error.ts";
-import { reconsiderationBatchStopped, reconsiderationGateway } from "../providers/reconsideration.ts";
+import { reconsiderationBatchStopped, reconsiderationGateway, scoreRecoveryPeer, ScoreRecoveryConflict } from "../providers/reconsideration.ts";
 
 /** One-time migration of legacy transient failures, within the shared generation budget.
  * This authorizes business replay, never a claim that the old attempt was free.
@@ -133,12 +133,18 @@ export async function reconsiderationCandidate(db: Db, r: Receipt, resume = fals
   else if (!r.request_id || a?.request_id !== r.request_id) reason = '原请求身份不完整';
   else if (['stopped','superseded'].includes(a?.disposition)) reason = '回执已停止或已由后续业务结案';
   else if (receiptOutcome(a?.error_details,a?.error,a?.response) !== 'invalid_request') reason = '此入口仅处理请求被拒绝的旧回执；结果未知请使用核对中的业务重放';
-  else if (target.kind === 'unsupported' || target.kind === 'backfill' || r.service === 'backfill' || r.purpose === 'score_article') reason = '此业务类型不支持旧回执续跑';
+  else if (target.kind === 'unsupported' || target.kind === 'backfill' || r.service === 'backfill') reason = '此业务类型不支持旧回执续跑';
   if (!reason) {
     const [consumed] = await db`SELECT 1 FROM receipt_reviews WHERE
       evidence->'reconsideration'->'consumed'->>'receiptId'=${String(r.id)}
       AND evidence->'reconsideration'->'consumed'->>'attempt'=${String(r.attempts)} LIMIT 1`;
     if (consumed) reason = '本次调用已使用过旧回执的一次额度，不能再次授权';
+  }
+  if (!reason && r.purpose === 'score_article') {
+    try { await scoreRecoveryPeer(db,r); } catch (error) {
+      if (!(error instanceof ScoreRecoveryConflict)) throw error;
+      reason = error.message;
+    }
   }
   if (!reason && !resume) {
     const [existing] = await db`SELECT 1 FROM receipt_recoveries WHERE receipt_id=${r.id} AND original_attempt=${r.attempts}`;
@@ -202,7 +208,7 @@ export async function createReceiptRecoveryBatch(batch: string, note: string, re
           WHERE a.receipt_id=${r.id} AND a.attempt=${r.attempts}`;
         if (expected.attempt !== r.attempts || expected.requestId !== r.request_id || expected.logicalKey !== r.logical_key
           || a?.request_id !== expected.requestId || receiptOutcome(a?.error_details,a?.error,a?.response) !== 'invalid_request'
-          || ['stopped','superseded'].includes(a?.disposition) || target.kind === 'unsupported' || target.kind === 'backfill' || r.purpose === 'score_article'
+          || ['stopped','superseded'].includes(a?.disposition) || target.kind === 'unsupported' || target.kind === 'backfill'
           || seenTargets.has(JSON.stringify(target))) throw new Error(`回执 ${r.id} 身份、处置或恢复目标不符合授权`);
         seenTargets.add(JSON.stringify(target));
         await tx`INSERT INTO receipt_reviews(receipt_id,attempt,outcome,disposition,note,actor,evidence)

@@ -12,7 +12,7 @@ import { settleReceiptReviews } from '@aihot/backend/admin/receipt-reviews';
 
 after(async () => { await stopBoss(); await closeDb(); });
 const failure = (id: string, policy = false) => new GatewayResponseError(400,id,{version:1,httpStatus:400,category:policy?'content_policy_rejected':'invalid_request',providerCode:null,retryable:false});
-async function fixture(purpose='prefilter_article', subject?: string) {
+async function fixture(purpose='prefilter_article', subject?: string, attemptTag?: string) {
   if (!subject) {
     const id=tag(), source=tag();
     await sql`INSERT INTO sources(id,name,kind,enabled) VALUES(${source},'test','rss',false)`;
@@ -20,7 +20,7 @@ async function fixture(purpose='prefilter_article', subject?: string) {
       VALUES(${id},${source},${id},${`https://example.test/${id}`},'test','failed','ok',now(),now())`;
     subject=`article:${id}@1`;
   }
-  const req={service:'reconsider-test',purpose,subject,model:'fixture',identity:{id:tag()},gatewayRequestId:randomUUID(),gatewayRecovery:true,outputMaxAttempts:3,
+  const req={service:'reconsider-test',purpose,subject,attemptTag,model:'fixture',identity:{id:tag()},gatewayRequestId:randomUUID(),gatewayRecovery:true,outputMaxAttempts:3,
     requestSummary:{gateway:{baseUrl:'http://127.0.0.1:1',project:'fixture',mode:'personal',model:'fixture',routes:[{provider:'fixture'}],registryRevision:'fixture',retry:{maxAttempts:1}}}};
   await assert.rejects(paidRequest(req,async()=>{throw failure(req.gatewayRequestId);}));
   const [r]=await sql`SELECT * FROM receipts WHERE logical_key=${logicalKeyFor(req)}`;
@@ -119,10 +119,107 @@ test('Gateway changes are rejected before a new call, while fresh UUID and key r
   assert.equal(calls,1);
 });
 
-test('score votes are outside the explicit reconsideration scope',async()=>{
+test('a score receipt without a vote identity cannot be authorized',async()=>{
   const f=await fixture('score_article');
   await assert.rejects(authorize(f),/不符合授权/);
   assert.equal((await sql`SELECT count(*)::int n FROM receipt_recoveries WHERE batch=${f.batch}`)[0]!.n,0);
+});
+
+for (const failedVote of [1,2]) test(`a frozen score vote ${failedVote} alone consumes its grant`, async () => {
+  const root = 'edition:1';
+  const f = await fixture('score_article', undefined, `${root}:score-${failedVote}`);
+  const other = { ...f.req, attemptTag: `${root}:score-${3-failedVote}`, gatewayRequestId:randomUUID() };
+  const target = { ...f.req, gatewayRequestId:randomUUID() };
+  const original = await sql`SELECT * FROM receipt_attempts WHERE receipt_id=${f.snapshot.id}`;
+  let targetCalls = 0, peerCalls = 0;
+  const sendTarget = () => withReconsideration(f.ref,()=>paidRequest(target,async()=>{targetCalls++;return ok();}));
+  const sendPeer = () => withReconsideration(f.ref,()=>paidRequest(other,async()=>{peerCalls++;return ok();}));
+  const unexpected = async () => { assert.fail('unapproved generation reached provider'); };
+  const prior = failedVote===2 ? await paidRequest(other,ok) : null;
+  await authorize(f);
+  for (const stale of [{...target,identity:{id:tag()}}, {...target,attemptTag:'another:score-1'}, {...other,subject:'article:another@1'}]) {
+    await assert.rejects(withReconsideration(f.ref,()=>paidRequest(stale,unexpected)),/Recovery identity|授权的输入/);
+  }
+  if (prior) {
+    const reused = await sendPeer();
+    assert.ok(reused.reused);
+    assert.equal(reused.receiptId,prior.receiptId);
+  } else {
+    await assert.rejects(sendPeer(),/原评分票/);
+  }
+  assert.equal((await sendTarget()).receiptId,f.snapshot.id);
+  if (!prior) {
+    await sql`INSERT INTO budgets(service,per_minute,per_hour,per_day) VALUES(${f.req.service},0,0,0)`;
+    try { await assert.rejects(sendPeer(),/Budget/); }
+    finally { await sql`DELETE FROM budgets WHERE service=${f.req.service}`; }
+    assert.equal((await sendPeer()).reused,false);
+  }
+  assert.ok((await sendTarget()).reused);
+  assert.ok((await sendPeer()).reused);
+  assert.equal(targetCalls,1);
+  assert.equal(peerCalls,prior ? 0 : 1);
+  assert.deepEqual(await sql`SELECT * FROM receipt_attempts WHERE receipt_id=${f.snapshot.id} AND attempt=1`,original);
+  const [v] = await sql`SELECT evidence FROM receipt_reviews WHERE receipt_id=${f.snapshot.id} AND attempt=1`;
+  assert.deepEqual(v!.evidence.reconsideration.consumed,{receiptId:f.snapshot.id,attempt:2,requestId:target.gatewayRequestId,logicalKey:f.snapshot.logicalKey});
+});
+
+test('a peer invalidated while recovery waits for its receipt lock cannot start another attempt',async()=>{
+  const f = await fixture('score_article',undefined,'score-2');
+  const first = {...f.req,attemptTag:'score-1',gatewayRequestId:randomUUID()};
+  const prior = await paidRequest(first,ok);
+  await authorize(f);
+  let calls = 0, checked: Promise<void> | undefined;
+  await sql.begin(async tx=>{
+    const [validator] = await tx`SELECT pg_backend_pid() AS pid FROM receipts WHERE id=${prior.receiptId} FOR UPDATE`;
+    checked = assert.rejects(withReconsideration(f.ref,()=>paidRequest(first,async()=>{calls++;return ok();})),/score peer no longer reusable/);
+    // Wait until paidRequest has read the received status and is waiting for this row lock.
+    const until = Date.now()+5000;
+    for (;;) {
+      const [waiter] = await tx`SELECT 1 FROM pg_locks WHERE NOT granted AND ${validator!.pid} = ANY(pg_blocking_pids(pid)) LIMIT 1`;
+      if (waiter) break;
+      assert.ok(Date.now()<until,'peer reuse did not reach the final receipt lock');
+      await new Promise(r=>setTimeout(r,10));
+    }
+    await tx`UPDATE receipt_attempts SET output_validation_error='invalid',status='failed' WHERE id=${prior.attemptId}`;
+    await tx`UPDATE receipts SET status='failed' WHERE id=${prior.receiptId}`;
+  });
+  await checked;
+  assert.equal(calls,0);
+  assert.equal((await sql`SELECT attempts FROM receipts WHERE id=${prior.receiptId}`)[0]!.attempts,1);
+});
+
+test('a new refusal on the ordinary second vote stops remaining score recoveries',async()=>{
+  for (const policy of [false,true]) {
+    const f = await fixture('score_article',undefined,'score-1'), pending = await fixture('score_article',undefined,'score-1');
+    await createReceiptRecoveryBatch(f.batch,'two original votes',undefined,{receipts:[f.snapshot,pending.snapshot],acceptDuplicateCharge:true});
+    await advanceReceiptRecoveryBatch(f.batch,2);
+    const first = {...f.req,gatewayRequestId:randomUUID()};
+    const second = {...f.req,attemptTag:'score-2',gatewayRequestId:randomUUID()};
+    await withReconsideration(f.ref,()=>paidRequest(first,ok));
+    await assert.rejects(withReconsideration(f.ref,()=>paidRequest(second,async()=>{throw failure(second.gatewayRequestId,policy);})));
+    assert.ok(await reconsiderationBatchStopped(sql,f.batch));
+    const [v] = await sql`SELECT evidence FROM receipt_reviews WHERE receipt_id=${f.snapshot.id} AND attempt=1`;
+    assert.equal(v!.evidence.reconsideration.consumed.requestId,first.gatewayRequestId);
+    assert.equal(v!.evidence.reconsideration.ordinaryScoreVote.requestId,second.gatewayRequestId);
+    let calls=0;
+    await assert.rejects(withReconsideration(pending.ref,()=>paidRequest({...pending.req,gatewayRequestId:randomUUID()},async()=>{calls++;return ok();})),/batch stopped/);
+    assert.equal(calls,0);
+  }
+});
+
+test('a missing first vote or a non-reusable peer blocks the score grant before dispatch',async()=>{
+  const noFirst = await fixture('score_article',undefined,'score-2');
+  await assert.rejects(authorize(noFirst),/另一张评分票/);
+  const f = await fixture('score_article',undefined,'score-1');
+  await authorize(f);
+  const other = {...f.req,attemptTag:'score-2',gatewayRequestId:randomUUID()};
+  await assert.rejects(paidRequest(other,async()=>{throw new Error('unknown outcome');}));
+  let calls=0;
+  await assert.rejects(withReconsideration(f.ref,()=>paidRequest({...f.req,gatewayRequestId:randomUUID()},async()=>{calls++; return ok();})),/另一张评分票/);
+  assert.equal(calls,0);
+  const stale = await fixture('score_article',undefined,'score-1');
+  await paidRequest({...stale.req,attemptTag:'score-2',identity:{id:tag()},gatewayRequestId:randomUUID()},ok);
+  await assert.rejects(authorize(stale),/另一张评分票/);
 });
 
 test('empty report without a successful pilot call never releases the remaining cohort',async()=>{
