@@ -2,6 +2,7 @@
 """Read-only comparison of AIHOT public news with a configured source inventory."""
 import argparse
 import base64
+import gzip
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -52,17 +53,22 @@ def identity(item):
 def source_keys(source):
     c = source['config']
     if source['kind'] == 'mp_account' and c.get('bizId'):
-        return {'wechat:' + str(c['bizId'])}
+        return {'wechat:' + str(biz) for biz in [c['bizId'], *c.get('previousBizIds', [])]}
     if source['kind'] == 'x_search':
         return {'x:' + v.lower() for v in re.findall(r'(?i)(?<![\w-])from:([A-Za-z0-9_]+)', c.get('query', ''))}
     return set()
 
 
-def compare(items, sources, aliases=None):
+def compare(items, sources, aliases=None, wechat_accounts=None):
     aliases = aliases or {}
     groups = {}
     for item in items:
         key = identity(item)
+        if key.startswith('unknown:') and wechat_accounts:
+            from audit_wechat_delivery import article_key
+            account = wechat_accounts.get(article_key(item['links']['original']))
+            if account:
+                key = 'wechat:' + account
         group = groups.setdefault(key, {'identity': key, 'names': set(), 'articles': []})
         group['names'].add(item['source']['name'])
         group['articles'].append(item)
@@ -132,9 +138,23 @@ def crawl(fetch, max_pages=200):
     raise ValueError('达到 max-pages；扫描未完成，不能宣称完整')
 
 
+def fetch_page(base, cursor):
+    query = {'mode': 'all', 'window': '7d', 'by': 'timeline', 'limit': 100}
+    if cursor:
+        query['cursor'] = cursor
+    req = Request(base.rstrip('/') + '/api/v1/items?' + urlencode(query),
+                  headers={'User-Agent': 'AIHOT-source-gap-audit/1.0', 'Accept': 'application/json',
+                           'Accept-Encoding': 'gzip'})
+    with urlopen(req, timeout=40) as response:
+        if response.headers.get('Content-Encoding', '').lower() == 'gzip':
+            with gzip.GzipFile(fileobj=response) as decoded:
+                return json.load(decoded)
+        return json.load(response)
+
+
 def production_inventory(ssh):
     # Explicit whitelist: never export credentials, provider tokens or the full config object.
-    keys = ['url', 'feedUrl', 'query', 'bizId', 'allowUrlPrefixes', 'urlTemplate']
+    keys = ['url', 'feedUrl', 'query', 'bizId', 'previousBizIds', 'allowUrlPrefixes', 'urlTemplate']
     pairs = ','.join("'%s',config->'%s'" % (k, k) for k in keys)
     sql = "SELECT json_agg(json_build_object('id',id,'name',name,'kind',kind,'enabled',enabled,'config',jsonb_strip_nulls(jsonb_build_object(%s)))) FROM sources;" % pairs
     result = subprocess.run(['ssh', '--', ssh, 'sudo -n -u postgres psql -X -At -d aihot -c ' + shlex.quote(sql)], check=True, capture_output=True, text=True, timeout=45)
@@ -182,7 +202,11 @@ def markdown(report):
 
 
 def main():
+    if sys.argv[1:2] == ['wechat']:
+        from audit_wechat_delivery import main as wechat_delivery
+        return wechat_delivery(sys.argv[2:])
     p = argparse.ArgumentParser(description=__doc__)
+    p.epilog = '逐篇核查公众号请运行 audit-source-gaps.py wechat --help。'
     p.add_argument('--base', default='https://aihot.news')
     p.add_argument('--hours', type=float, default=48)
     p.add_argument('--until', help='ISO 时间，默认运行开始时刻；必须在官方7天窗口内')
@@ -193,6 +217,7 @@ def main():
     p.add_argument('--replay', type=Path, help='读取旧报告目录的 capture.json，离线重新比较')
     p.add_argument('--max-pages', type=int, default=200)
     p.add_argument('--aliases', type=Path, default=Path(__file__).resolve().parent.parent / 'industry/source-audit-aliases.json', help='官方来源名到本地 source ID 的已核实渠道映射')
+    p.add_argument('--wechat-evidence', type=Path, help='独立核实的微信短链与规范原文对照，格式同 wechat --expected')
     a = p.parse_args()
     if not 0 < a.hours <= 144 or a.max_pages < 1:
         p.error('hours 必须在 (0,144] 内，max-pages 必须大于0；为滚动窗口留余量')
@@ -205,22 +230,23 @@ def main():
     inventory = production_inventory(a.ssh) if a.ssh else json.loads(a.sources.read_text())
     sources = validate_inventory(inventory)
     aliases = json.loads(a.aliases.read_text())
+    evidence_file = a.wechat_evidence or (a.replay / 'wechat-evidence.json' if a.replay and (a.replay / 'wechat-evidence.json').exists() else None)
+    evidence = json.loads(evidence_file.read_text()) if evidence_file else []
+    from audit_wechat_delivery import verified_accounts
+    wechat_accounts = verified_accounts(evidence)
     if not isinstance(aliases, dict) or any(not isinstance(v, list) or not all(isinstance(i, str) for i in v) for v in aliases.values()):
         raise ValueError('aliases 必须是来源名称到 source ID 数组的对象')
     a.out.mkdir(parents=True, exist_ok=False)
     (a.out / 'inventory.json').write_text(json.dumps(inventory, ensure_ascii=False, indent=2) + '\n')
     (a.out / 'aliases.json').write_text(json.dumps(aliases, ensure_ascii=False, indent=2) + '\n')
+    if evidence:
+        (a.out / 'wechat-evidence.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + '\n')
     if a.replay:
         iterator = iter(capture['pages'])
         pages, items = crawl(lambda _: next(iterator), a.max_pages)
     else:
         def fetch(cursor):
-            query = {'mode': 'all', 'window': '7d', 'by': 'timeline', 'limit': 100}
-            if cursor:
-                query['cursor'] = cursor
-            req = Request(a.base.rstrip('/') + '/api/v1/items?' + urlencode(query), headers={'User-Agent': 'AIHOT-source-gap-audit/1.0', 'Accept': 'application/json'})
-            with urlopen(req, timeout=40) as response:
-                data = json.load(response)
+            data = fetch_page(a.base, cursor)
             # Cursor dependency is sequential; stay below the documented 60 requests/minute.
             time.sleep(1.1)
             print(f"已读取第 {fetch.page} 页：{len(data.get('items', []))} 条", file=sys.stderr)
@@ -237,7 +263,7 @@ def main():
               'inventoryLabel': inventory.get('label', str(a.sources)), 'inventoryCapturedAt': inventory.get('capturedAt'),
               'inventorySha256': hashlib.sha256((a.out / 'inventory.json').read_bytes()).hexdigest(),
               'enabledSources': sum(s['enabled'] for s in sources), 'pages': len(pages), 'scannedItems': len(items),
-              'windowItems': len(selected), 'groups': compare(selected, sources, aliases)}
+              'windowItems': len(selected), 'groups': compare(selected, sources, aliases, wechat_accounts)}
     (a.out / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
     (a.out / 'report.md').write_text(markdown(report) + '\n')
     print(f"查询完成：窗口内 {len(selected)} 条公开动态、{len(report['groups'])} 个来源身份。报告：{a.out / 'report.md'}")
@@ -248,5 +274,8 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as error:
-        print(f'审计未完成（{type(error).__name__}）；不得据此判定无缺口。已取页面保留在输出目录。检查参数、网络或上游分页后换新目录重跑。', file=sys.stderr)
+        if sys.argv[1:2] == ['wechat']:
+            print(f'逐篇核查未完成（{type(error).__name__}）。请核对原文清单、SSH 权限及两库的只读访问；本次不能判定缺失或健康。', file=sys.stderr)
+        else:
+            print(f'审计未完成（{type(error).__name__}）；不得据此判定无缺口。已取页面保留在输出目录。检查参数、网络或上游分页后换新目录重跑。', file=sys.stderr)
         sys.exit(1)
