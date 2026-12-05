@@ -1,4 +1,8 @@
 // Reconciliation never infers billing from HTTP status, missing usage, or a missing ledger row.
+import { isDeepStrictEqual } from 'node:util';
+import { reconsiderationGateway } from '../providers/reconsideration.ts';
+import { jsonMaxAttempts, prepareGatewayRequest } from '../providers/gateway.ts';
+import { logicalKeyFor, MAX_RECOVERY_SENDS } from '../providers/receipts.ts';
 import { z } from "zod";
 import { sql, type Db } from "../db.ts";
 import { queueProcessing } from "../jobs/content.ts";
@@ -142,5 +146,87 @@ export async function releaseUnknownReceipt(id: number, input: {
         ${tx.json({ status: "unknown", requestId: r.request_id })},
         ${tx.json({ status: "failed", billed: input.billed, ...recovered, ...(input.evidence ? { evidence: input.evidence } : {}) } as never)})`;
     return { id, status: "failed", subject: r.subject, purpose: r.purpose, ...recovered };
+  });
+}
+
+export const PrefilterReplaySnapshot = z.object({
+  id: z.number().int().positive().safe(), attempt: z.number().int().positive().safe(),
+  requestId: z.string().uuid(), logicalKey: z.string().min(1), articleId: z.string().min(1), revision: z.number().int().positive().safe(),
+});
+export type PrefilterReplaySnapshot = z.infer<typeof PrefilterReplaySnapshot>;
+
+/** Operator-authorized new generation after the old UUID's transport recovery has stopped. */
+export async function replayExhaustedPrefilter(snapshot: PrefilterReplaySnapshot, authorization?: { note: string; acceptDuplicateCharge: boolean }) {
+  const f = PrefilterReplaySnapshot.parse(snapshot);
+  if (authorization && (!authorization.acceptDuplicateCharge || !authorization.note.trim() || authorization.note.length > 2000)) {
+    throw new Conflict('执行须说明原因并明确接受本次可能重复计费');
+  }
+  const batch = `prefilter-transport-${f.id}-${f.attempt}`;
+  const target = { kind: 'article', id: f.articleId, revision: f.revision };
+  // Read the normal input outside the transaction so a one-connection pool can make progress.
+  // The locked article below and the worker at dispatch both recheck the frozen identity.
+  const { loadAnalyzeInput, prefilterRequest } = await import('../editorial/analyze.ts');
+  const { describeChatRequest } = await import('../providers/llm.ts');
+  const { modelFor } = await import('../editorial/models.ts');
+  const articleInput = await loadAnalyzeInput(f.articleId);
+  const model = await modelFor('prefilter');
+  return sql.begin(async tx => {
+    const [r] = await tx`SELECT * FROM receipts WHERE id=${f.id} ${authorization ? tx`FOR UPDATE` : tx``}`;
+    if (!r || r.purpose !== 'prefilter_article' || r.service === 'backfill' || r.subject !== `article:${f.articleId}@${f.revision}`) throw new Conflict('预筛业务目标与冻结清单不符');
+
+    const [a] = await tx`SELECT a.*,v.disposition,v.evidence,v.billed FROM receipt_attempts a
+      LEFT JOIN receipt_reviews v ON v.receipt_id=a.receipt_id AND v.attempt=a.attempt
+      WHERE a.receipt_id=${f.id} AND a.attempt=${f.attempt}`;
+    if (!a || a.request_id !== f.requestId || r.logical_key !== f.logicalKey) throw new Conflict('原 attempt、UUID 或 logical key 与冻结清单不符');
+    const [existing] = await tx`SELECT state,batch FROM receipt_recoveries WHERE receipt_id=${f.id} AND original_attempt=${f.attempt}`;
+    if (existing) {
+      const grant = a.evidence?.reconsideration;
+      if (existing.batch !== batch || !a.evidence?.prefilterTransport || grant?.requestId !== f.requestId || grant.logicalKey !== f.logicalKey) throw new Conflict('该 attempt 已由其他恢复批次接管');
+      return { id:f.id, attempt:f.attempt, batch, state:existing.state, result:'already_authorized' };
+    }
+    if (r.status !== 'unknown' || r.attempts !== f.attempt || r.request_id !== f.requestId || a.status !== 'unknown'
+      || !r.recovery_exhausted || a.recovery_action !== 'retry_same_request' || a.recovery_sends !== MAX_RECOVERY_SENDS
+      || a.error_details?.category !== 'transport_error' || receiptOutcome(a.error_details,a.error,a.response) !== 'unknown'
+      || ['stopped','superseded'].includes(a.disposition)) throw new Conflict('当前 attempt 并非已耗尽同 UUID 恢复次数的未知传输结果');
+    const [prior] = await tx`SELECT 1 FROM receipt_reviews WHERE evidence->'reconsideration'->'consumed'->>'receiptId'=${String(f.id)} LIMIT 1`;
+    if (prior) throw new Conflict('该回执已使用过一次新生成授权');
+    const [article] = await tx`SELECT ar.revision,ar.processing_state,ar.managed_backfill_id,ar.content_discarded_at,ar.body_status,
+        s.kind,s.config->>'provider' AS provider,s.participation_mode
+      FROM articles ar JOIN sources s ON s.id=ar.source_id WHERE ar.id=${f.articleId}
+      ${authorization ? tx`FOR UPDATE OF ar FOR SHARE OF s` : tx``}`;
+    if (!article || article.revision !== f.revision || article.processing_state !== 'failed' || article.managed_backfill_id) throw new Conflict('文章版本、失败状态或回填归属已改变');
+    if (article.participation_mode !== 'editorial' || article.content_discarded_at
+      || (article.kind === 'mp_account' && article.provider === 'wechat2rss' && article.body_status !== 'ok')) throw new Conflict('文章当前不进入编辑预筛队列');
+    const tag = analysisTag(r as unknown as Receipt);
+    if (!articleInput || articleInput.revision !== f.revision || !tag
+      || logicalKeyFor(describeChatRequest({ ...prefilterRequest(articleInput), model, ...tag })) !== f.logicalKey) throw new Conflict('当前预筛输入或模型已改变');
+    const siblings = await tx`SELECT a.error_details,a.error,a.response,v.disposition FROM receipts r
+      JOIN receipt_attempts a ON a.receipt_id=r.id AND a.attempt=r.attempts
+      LEFT JOIN receipt_reviews v ON v.receipt_id=r.id AND v.attempt=r.attempts
+      WHERE r.subject=${`article:${f.articleId}`} OR r.subject LIKE ${`article:${f.articleId}@%`} OR r.subject LIKE ${`article:${f.articleId}:fact:%`}`;
+    if (siblings.some(s=>s.disposition==='stopped' || receiptOutcome(s.error_details,s.error,s.response)==='content_policy_rejected')) throw new Conflict('同篇存在已停止或审核拒绝的回执');
+    const current = prepareGatewayRequest(r.model,120_000);
+    if (!current?.recoveryEnabled || r.request?.gateway?.logicalRequestId !== f.requestId
+      || !isDeepStrictEqual(reconsiderationGateway(r.request.gateway),reconsiderationGateway(current.summary))
+      || f.attempt >= jsonMaxAttempts()) throw new Conflict('原 Gateway 身份、路由或剩余生成额度不符');
+
+    if (!authorization) return { id:f.id, attempt:f.attempt, batch, result:'eligible', articleId:f.articleId, revision:f.revision, originalSends:a.recovery_sends, maximumNewGenerations:1, billed:a.billed };
+    const note = authorization.note.trim();
+    const ref = { receiptId:f.id, attempt:f.attempt };
+    const grant = { batch,requestId:f.requestId,logicalKey:f.logicalKey,gateway:reconsiderationGateway(r.request.gateway) };
+    await tx`INSERT INTO receipt_reviews(receipt_id,attempt,note,actor,evidence)
+      VALUES(${f.id},${f.attempt},${note},'receipt-prefilter-replay',${tx.json({ prefilterTransport:true,reconsideration:grant } as never)})
+      ON CONFLICT(receipt_id,attempt) DO UPDATE SET note=excluded.note,actor=excluded.actor,
+        evidence=coalesce(receipt_reviews.evidence,'{}'::jsonb) || excluded.evidence,updated_at=now()`;
+    await tx`UPDATE receipts SET status='failed',error='Operator authorized one prefilter generation; original billing remains unknown',updated_at=now() WHERE id=${f.id}`;
+    const recovery = await recoverTask(tx,r as unknown as Receipt,ref);
+    const [job] = recovery.jobId ? await tx`SELECT 1 FROM pgboss.job WHERE id=${recovery.jobId} AND name=${QUEUES.analyze}
+      AND data->>'articleId'=${f.articleId} AND data->'reconsideration'=${tx.json(ref)}::jsonb` : [];
+    if (!job) throw new Conflict('预筛恢复任务未进入指定文章的分析队列，授权事务已撤销');
+    await tx`INSERT INTO receipt_recoveries(receipt_id,original_attempt,batch,target_key,target,note,original_status,state,started_at,evidence)
+      VALUES(${f.id},${f.attempt},${batch},${JSON.stringify(target)},${tx.json(target)},${note},'unknown','queued',now(),${tx.json({route:recovery.recovery,jobId:recovery.jobId!})})`;
+    await tx`INSERT INTO audit_log(actor,action,subject,reason,after) VALUES('receipt-prefilter-replay','receipt.authorize_replay',${`receipt:${f.id}`},${note},
+      ${tx.json({batch,attempt:f.attempt,acceptDuplicateCharge:true,originalStatus:'unknown',target})})`;
+    return { id:f.id,attempt:f.attempt,batch,state:'queued',result:'authorized',jobId:recovery.jobId };
   });
 }

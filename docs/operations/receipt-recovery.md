@@ -136,6 +136,17 @@ node --env-file=/home/ubuntu/aihot/shared/app.env scripts/recover-receipts.ts \
 
 `--status` 核验业务结果并结案，不放行或排新任务。退出码 `0` 表示预览完成或该批全部结案；`2` 表示还有待排队、处理中或未解决项；`1` 表示执行错误。`--json` 提供逐条剩余目标和原 attempt，供 Codex／Claude 定向诊断。不能把“脚本正常退出了”或“已经排队”当作全部恢复。
 
+## 已耗尽同 UUID 恢复的预筛传输异常
+
+只对已核实的普通文章预筛回执使用 `scripts/replay-prefilter-receipts.ts`。冻结清单的格式为 `{"version":1,"receipts":[{"id":123,"attempt":1,"requestId":"原 UUID","logicalKey":"原 logical key","articleId":"原文章 ID","revision":1}]}`。先在发布目录预览清单中全部目标。原 Gateway 请求的派发与账单仍可能未知。
+
+```bash
+node --env-file=/home/ubuntu/aihot/shared/app.env scripts/replay-prefilter-receipts.ts --manifest frozen.json
+node --env-file=/home/ubuntu/aihot/shared/app.env scripts/replay-prefilter-receipts.ts --manifest frozen.json --receipt 123 --apply --accept-duplicate-charge --note '所有者已接受该次重放可能重复收费'
+```
+
+执行每次限清单中的一个 ID，会在原预算内授权同一预筛输入一次新生成，保留原始 attempt 和发送记录。相同清单与 ID 可以重复执行。`authorized` 表示已入队，`already_authorized` 表示先前已登记。新生成再次失败后停止。以原文章当前版本的正常筛除结果或可读公开文章核验业务恢复。
+
 ## 仅筛选旧协议暂态异常
 
 `--transient-only` 用于一次性筛选旧协议的暂态积压，不把旧 UUID 冒充 recovery v1 请求。候选须同时满足：主回执为 unknown 且有 Gateway UUID、`updated_at` 早于十分钟前、原请求未记录 recovery v1、累计 generation 次数小于 `LLM_JSON_MAX_ATTEMPTS`（默认三次），并且当前 attempt 尚未被任何恢复批次冻结。

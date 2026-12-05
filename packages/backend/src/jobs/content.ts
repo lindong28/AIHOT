@@ -14,7 +14,7 @@ import { ModelOutputError } from "../providers/llm.ts";
 import { ensureQueue, enqueue, QUEUES, shutdownSignal } from "./queue.ts";
 import { backfillContext } from "../backfill/context.ts";
 import { discardFilteredContent } from "../content/retention.ts";
-import { withReconsideration, type ReconsiderationRef } from "../providers/reconsideration.ts";
+import { reconsiderationContext, withReconsideration, type ReconsiderationRef } from "../providers/reconsideration.ts";
 
 /** Minutes to wait after the n-th failed attempt; one more failure after the last ends in "failed". */
 const RETRY_MINUTES = [5, 10, 20, 40, 60, 120, 240, 360];
@@ -103,8 +103,22 @@ export async function settleNonEditorial(articleId: string): Promise<{ group: bo
   return { group: row.participation_mode === "hot_signal" && !isHistorical(row) };
 }
 
+// A redelivered authorization can arrive after its original job already published or settled.
+async function articleRecovery(ref: ReconsiderationRef | undefined, articleId: string, db: Db = sql) {
+  if (!ref) return undefined;
+  const [row] = await db`SELECT x.state,x.target->>'id' AS target_id,(x.target->>'revision')::int AS revision
+    FROM receipt_recoveries x JOIN receipt_reviews v ON v.receipt_id=x.receipt_id AND v.attempt=x.original_attempt
+    JOIN receipts r ON r.id=x.receipt_id
+    WHERE x.receipt_id=${ref.receiptId} AND x.original_attempt=${ref.attempt} AND v.evidence ? 'reconsideration'
+      AND (v.evidence->>'prefilterTransport'='true' OR r.purpose='score_article')`;
+  if (row && row.target_id !== articleId) throw new Error('Recovery article identity changed');
+  return row;
+}
+
 /** attemptTag makes an explicit re-evaluation a new (paid) request; the same tag reuses its receipt. */
 export async function processArticle(articleId: string, opts: { attemptTag?: string } = {}): Promise<{ state: string }> {
+  const replay = await articleRecovery(reconsiderationContext.getStore(), articleId);
+  if (replay && replay.state !== 'queued') return { state: 'settled-recovery' };
   const [managed] = await sql`SELECT managed_backfill_id,content_discarded_at FROM articles WHERE id = ${articleId}`;
   if (managed?.content_discarded_at) return { state: "discarded" };
   if (managed?.managed_backfill_id && backfillContext.getStore()?.runId !== managed.managed_backfill_id) return { state: "managed-backfill" };
@@ -112,10 +126,11 @@ export async function processArticle(articleId: string, opts: { attemptTag?: str
     SELECT s.participation_mode, a.processing_state, a.revision, a.backfill, a.published_at, a.discovered_at FROM articles a JOIN sources s ON s.id = a.source_id WHERE a.id = ${articleId}`;
   if (!found) return { state: "missing" };
   const row = { ...found, historical: isHistorical(found) };
+  if (replay && row.revision !== replay.revision) return { state: 'settled-recovery' };
   if (row.participation_mode !== "editorial") {
     // Normally queued straight for grouping (queueProcessing); an explicit re-evaluation lands here.
     const { group } = await settleNonEditorial(articleId);
-    if (group) await enqueue(QUEUES.group, { articleId, signalOnly: true }, { singletonKey: articleId, priority: PRIORITY.liveSignal });
+    if (group && !replay) await enqueue(QUEUES.group, { articleId, signalOnly: true }, { singletonKey: articleId, priority: PRIORITY.liveSignal });
     return { state: "skipped" };
   }
   try {
@@ -179,15 +194,26 @@ export async function registerContentJobs(boss: PgBoss, concurrency = Number(pro
     const { articleId, attemptTag } = job.data;
     try {
       const result = await withReconsideration(job.data.reconsideration, () => processArticle(articleId, { attemptTag }));
-      if (result.state !== "unknown-receipt") {
+      if (result.state !== "unknown-receipt" && result.state !== "settled-recovery") {
         await sql`UPDATE articles SET processing_attempts = 0, processing_retry_at = NULL, processing_queued_at = NULL,
                     processing_attempt_tag = NULL WHERE id = ${articleId} AND processing_attempt_tag IS NOT DISTINCT FROM ${attemptTag ?? null}`;
       }
       return result;
     } catch (error) {
       if (job.data.reconsideration) {
-        await sql`UPDATE articles SET processing_state='failed',processing_retry_at=NULL,processing_queued_at=NULL,
-          processing_error=${String(error).slice(0,500)} WHERE id=${articleId}`;
+        const ref = job.data.reconsideration;
+        const settled = await sql.begin(async tx => {
+          const [article] = await tx`SELECT revision,processing_state FROM articles WHERE id=${articleId} FOR UPDATE`;
+          const replay = await articleRecovery(ref, articleId, tx);
+          if (replay && (replay.state !== 'queued' || replay.revision !== article?.revision)) return true;
+          // Publication can still fail after analysis commits. Preserve the result but retry the job.
+          if (!replay || !['analyzed','blocked','skipped'].includes(article?.processing_state)) {
+            await tx`UPDATE articles SET processing_state='failed',processing_retry_at=NULL,processing_queued_at=NULL,
+              processing_error=${String(error).slice(0,500)} WHERE id=${articleId}`;
+          }
+          return false;
+        });
+        if (settled) return { state: 'settled-recovery' };
         throw error; // pg-boss retains the exact recovery context; the normal sweep must not replace it
       }
       return afterFailure(articleId, error);

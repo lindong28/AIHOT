@@ -161,6 +161,16 @@ for (const failedVote of [1,2]) test(`a frozen score vote ${failedVote} alone co
   assert.deepEqual(await sql`SELECT * FROM receipt_attempts WHERE receipt_id=${f.snapshot.id} AND attempt=1`,original);
   const [v] = await sql`SELECT evidence FROM receipt_reviews WHERE receipt_id=${f.snapshot.id} AND attempt=1`;
   assert.deepEqual(v!.evidence.reconsideration.consumed,{receiptId:f.snapshot.id,attempt:2,requestId:target.gatewayRequestId,logicalKey:f.snapshot.logicalKey});
+  const articleId=f.req.subject!.slice('article:'.length,-2);
+  await sql`INSERT INTO analyses(article_id,input_revision,origin,relevance,title_zh,summary_zh) VALUES(${articleId},1,'model','pass','评分标题','评分结果')`;
+  await sql`UPDATE articles SET processing_state='analyzed' WHERE id=${articleId}`;
+  const {publishArticle}=await import('@aihot/backend/publication/publish');
+  await publishArticle(articleId);
+  await settleReceiptRecoveryBatch(f.batch);
+  const {processArticle}=await import('@aihot/backend/jobs/content');
+  assert.equal((await withReconsideration(f.ref,()=>processArticle(articleId))).state,'settled-recovery');
+  const [final]=await sql`SELECT a.processing_state,p.analysis_id FROM articles a JOIN publications p ON p.article_id=a.id WHERE a.id=${articleId}`;
+  assert.equal(final!.processing_state,'analyzed'); assert.ok(final!.analysis_id);
 });
 
 test('a peer invalidated while recovery waits for its receipt lock cannot start another attempt',async()=>{

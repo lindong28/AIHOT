@@ -122,7 +122,7 @@ export interface ReceiptResult {
 }
 
 const PENDING_STALE_MS = 10 * 60 * 1000;
-const MAX_RECOVERY_SENDS = 3;
+export const MAX_RECOVERY_SENDS = 3;
 
 export function logicalKeyFor(req: ReceiptRequest): string {
   const identity = sha256(stableJson(req.identity));
@@ -175,6 +175,10 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
       throw new ReceiptRecoveryStoppedError(0, String(e));
     });
     const reconsideration = authorization?.ordinaryScoreVote ? null : authorization;
+    const transportReplay = reconsideration?.evidence.prefilterTransport === true;
+    if (transportReplay && (!req.gatewayRecovery || reconsideration!.grant.logicalKey !== logicalKey)) {
+      throw new ReceiptRecoveryStoppedError(reconsideration!.ref.receiptId, 'authorized prefilter input changed');
+    }
     let imageParentKey: string | undefined;
     if (req.imageFallbackFrom) {
       const from = req.imageFallbackFrom;
@@ -209,7 +213,7 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
       FROM receipts WHERE logical_key = ${logicalKey} FOR UPDATE`;
     if (authorization?.reuseOnly && !existing) throw new ReceiptRecoveryStoppedError(authorization.ref.receiptId, 'score peer no longer available');
     if (existing) {
-      const [current] = await tx`SELECT a.*,v.disposition,v.outcome,
+      const [current] = await tx`SELECT a.*,v.disposition,v.outcome,v.evidence->>'prefilterTransport' AS prefilter_transport,
         EXISTS (SELECT 1 FROM receipt_attempts p WHERE p.receipt_id=a.receipt_id AND p.output_validation_error IS NOT NULL) AS output_retry
         FROM receipt_attempts a
         LEFT JOIN receipt_reviews v ON v.receipt_id=a.receipt_id AND v.attempt=a.attempt
@@ -240,7 +244,11 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
         await markUnknown(tx, existing.id, "placeholder went stale without a recorded result");
         existing.status = "unknown";
       }
-      if (req.gatewayRecovery && existing.recovery_exhausted) throw new ReceiptRecoveryExhaustedError(existing.id);
+      const authorizedTransport = transportReplay && !reconsideration!.grant.consumed && existing.status === 'failed'
+        && reconsideration!.ref.receiptId === existing.id && reconsideration!.ref.attempt === existing.attempts
+        && reconsideration!.grant.requestId === existing.request_id;
+      if (current?.prefilter_transport === 'true' && !authorizedTransport) throw new ReceiptRecoveryStoppedError(existing.id, 'authorized job required');
+      if (req.gatewayRecovery && existing.recovery_exhausted && !authorizedTransport) throw new ReceiptRecoveryExhaustedError(existing.id);
       if (req.gatewayRecovery && existing.retry_after && existing.retry_after.getTime() > Date.now()) {
         throw new ReceiptRetryError(existing.id, Math.max(1, Math.ceil((existing.retry_after.getTime()-Date.now())/1000)));
       }
@@ -277,7 +285,7 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
         WHERE id = ${existing.id} RETURNING attempts`;
       const attemptId = await startAttempt(tx, existing.id, r!.attempts, req, !!current?.output_retry);
       if (reconsideration) await recordReconsiderationSend(tx, reconsideration, { receiptId: existing.id, attempt: r!.attempts, requestId: req.gatewayRequestId ?? null, logicalKey });
-      return { kind: "call" as const, id: existing.id, attemptId, requestId: req.gatewayRequestId, outputRetry: !!current?.output_retry };
+      return { kind: "call" as const, id: existing.id, attemptId, requestId: req.gatewayRequestId, outputRetry: !!current?.output_retry, transportReplay };
     }
     if (continuationLimit !== undefined && continuationLimit < 1) throw new ReceiptRecoveryStoppedError(Number(corrections[0]?.receipt_id), 'correction generation allowance exhausted');
     if (reconsideration?.grant.consumed) throw new ReceiptRecoveryStoppedError(reconsideration.ref.receiptId, 'authorized generation consumed');
@@ -321,7 +329,10 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
       const details = error instanceof GatewayResponseError ? safeGatewayFailure(error.details) : null;
       const known = receiptOutcome(details, message);
       stopped ||= known !== "unknown";
-      if (recovery && recovery.action !== 'stop' && !stopped) {
+      if (claimed.transportReplay && !stopped) {
+        // Preserve the provider's recovery instruction on the attempt without scheduling an extra paid send.
+        exhausted = true;
+      } else if (recovery && recovery.action !== 'stop' && !stopped) {
         exhausted = recovery.action === 'retry_same_request' ? attempt!.recovery_sends >= MAX_RECOVERY_SENDS : attempt!.attempt >= (req.outputMaxAttempts ?? 3);
         if (!exhausted) retrySeconds = Math.max(recovery.retry_after_s, 3 * 2 ** (attempt!.recovery_sends-1));
       }
