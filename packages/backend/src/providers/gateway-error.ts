@@ -49,7 +49,7 @@ export function safeGatewayFailure(value: unknown): GatewayFailure | null {
   return {
     version: 1,
     httpStatus: Number.isInteger(v.httpStatus) && Number(v.httpStatus) >= 100 && Number(v.httpStatus) <= 599 ? Number(v.httpStatus) : null,
-    providerCode: typeof v.providerCode === "string" && CODES.has(v.providerCode) ? v.providerCode : null,
+    providerCode: typeof v.providerCode === "string" && (CODES.has(v.providerCode) || v.providerCode === "InvalidSubscription") ? v.providerCode : null,
     category: typeof v.providerCode === "string" && POLICY_CODES.has(v.providerCode) ? "content_policy_rejected" : v.category as Category,
     ...(typeof v.parameter === "string" && PARAMETERS.has(v.parameter) ? { parameter: v.parameter } : {}),
     retryable: typeof v.retryable === "boolean" ? v.retryable : null,
@@ -68,6 +68,11 @@ export function gatewayFailure(body: unknown, headers: Headers, status: number):
   const safe = projected ? { ...projected, ...restart } : null;
   // Historical Gateway/provider responses have no projection. Only recognize known codes.
   const code = typeof error?.code === "number" && Number.isInteger(error.code) ? String(error.code) : typeof error?.code === "string" ? error.code : null;
+  // A subscription rejection identifies an account problem, without granting new retry authority.
+  if (status === 400 && code === "InvalidSubscription") {
+    if (safe) return safe.providerCode || safe.category === "content_policy_rejected" ? safe : { ...safe, providerCode: code };
+    return { version: 1, httpStatus: status, providerCode: code, category: "unknown", retryable: null };
+  }
   const rejected = status === 400 && !!code && POLICY_CODES.has(code);
   const invalid = status === 400 && !!code && CODES.has(code) && !rejected && code !== "insufficient_quota";
   const parameter = typeof error?.param === "string" && PARAMETERS.has(error.param) ? { parameter: error.param } : {};

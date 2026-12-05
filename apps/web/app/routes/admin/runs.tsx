@@ -185,7 +185,8 @@ export default function RunsAdmin({ loaderData }: Route.ComponentProps) {
                   {x.input_summary.imagesTruncated && <div>仅保留前 16 张图片规格。</div>}
                 </details>}
                 {x.error_details?.gatewayCode === 'restart_required' && <div>Gateway 配置版本冲突；核对服务已加载版本和完整请求账本后再恢复。</div>}
-                {x.recovery_status === 'invalid_request' && <div>{x.error_details?.providerCode ? "请按已记录错误码核查输入和参数。" : "本系统未保留具体原因。"}请按请求标识核查；不要原样重复调用。</div>}
+                {x.recovery_status !== 'content_policy_rejected' && x.error_details?.providerCode === 'InvalidSubscription' && <div>供应商拒绝了当前订阅。请核对这条路线的账号状态及后台调用资格，再按原回执恢复。</div>}
+                {x.recovery_status === 'invalid_request' && x.error_details?.providerCode !== 'InvalidSubscription' && <div>{x.error_details?.providerCode ? "请按已记录错误码核查输入和参数。" : "本系统未保留具体原因。"}请按请求标识核查；不要原样重复调用。</div>}
                 {x.recovery_status === "content_policy_rejected" && <div>{x.error_details?.contentFilter
                   ? `审核对象：${x.error_details.contentFilter.role === "user" ? "输入" : "输出"} · 等级 ${x.error_details.contentFilter.level}`
                   : "本系统未保留具体审核原因"}</div>}

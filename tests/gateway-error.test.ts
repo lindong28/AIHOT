@@ -2,6 +2,19 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { gatewayFailure, safeGatewayFailure, contentPolicyRejected } from "../packages/backend/src/providers/gateway-error.ts";
 
+test("an invalid provider subscription keeps its exact code without copying account details or changing recovery", () => {
+  const error = {code: "InvalidSubscription", message: "private account details"};
+  const unprojected = gatewayFailure({error}, new Headers(), 400);
+  assert.equal(unprojected.providerCode, "InvalidSubscription");
+  assert.equal(unprojected.category, "unknown");
+  const failure = {version: 1, httpStatus: 400, category: "invalid_request", providerCode: null, retryable: false};
+  const projected = gatewayFailure({error: {...error, failure}}, new Headers(), 400);
+  assert.deepEqual(safeGatewayFailure(projected), {...failure, providerCode: "InvalidSubscription"});
+  assert.ok(!JSON.stringify(projected).includes(error.message));
+  const policy = {...failure, category: "content_policy_rejected", providerCode: "1301"};
+  assert.equal(gatewayFailure({error: {...error, failure: policy}}, new Headers(), 400).providerCode, "1301");
+});
+
 test("optional metadata validation keeps unknown fields out and never infers quota from 429",()=>{
   assert.equal(safeGatewayFailure({version:2,category:"timeout"}),null);
   for (const filter of [{role:"system",level:1},{role:"user",level:4},{role:"assistant",level:"2"},{role:["user"],level:2}]) {
