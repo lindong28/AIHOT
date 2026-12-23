@@ -1,7 +1,7 @@
 import { tag } from './setup.ts';
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { mkdtemp, mkdir, writeFile, rm, stat, utimes } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, stat, symlink, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { config } from '@aihot/backend/config';
@@ -44,5 +44,30 @@ test('cache access errors fail the job without preventing the other cache from e
     assert.ok(await stat(fresh));
     await rm(path.join(dir, 'imgcache'));
     assert.equal((await dailyRetention()).prunedCache, 0);
+  } finally { config.dataDir = original; await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a missing volume is distinct from a fresh cache and an expired mounted entry', async () => {
+  const original = config.dataDir, dir = await mkdtemp(path.join(tmpdir(), 'aihot-volume-'));
+  config.dataDir = dir;
+  try {
+    const target = path.join(dir, 'volume');
+    await symlink(target, path.join(dir, 'ogcache'));
+    await assert.rejects(dailyRetention(), e => String(e).slice(0, 300).includes('ogcache unavailable'));
+    config.dataDir = path.join(dir, 'ogcache');
+    await assert.rejects(dailyRetention(), e => String(e).slice(0, 300).includes('imgcache unavailable'));
+    config.dataDir = dir;
+    await mkdir(target);
+    const old = path.join(target, 'old.png');
+    await writeFile(old, 'expired');
+    await utimes(old, new Date(0), new Date(0));
+    const before = await stat(old);
+    const result = await dailyRetention();
+    assert.equal(result.prunedCache, 1);
+    assert.equal(result.ogcache.device, before.dev);
+    assert.equal(result.ogcache.removedBytes, before.blocks * 512);
+    assert.equal(result.ogcache.failed, 0);
+    assert.equal(result.imgcache.device, null);
+    assert.equal((await dailyRetention()).ogcache.removed, 0);
   } finally { config.dataDir = original; await rm(dir, { recursive: true, force: true }); }
 });

@@ -39,6 +39,37 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def check_install_paths(release):
+    # npm ci empties each workspace installation as well as the top-level one.
+    release = release.resolve(strict=True)
+    manifest = release / "package.json"
+    patterns = json.loads(manifest.read_text()).get("workspaces", []) if manifest.exists() else []
+    roots = [release]
+    for pattern in patterns:
+        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+            raise Incomplete("Workspace outside the release")
+        roots.extend(release.glob(pattern))
+    for root in roots:
+        deps = root / "node_modules"
+        if (root.resolve() != root or deps.is_symlink() or deps.is_mount()
+                or (deps.exists() and not deps.is_dir())):
+            raise Incomplete("Shared installation path; prepare a separate release")
+
+
+def installed(release):
+    """A release may keep its build and preparation record after retiring npm files."""
+    modules = release / "node_modules"
+    if modules.is_symlink():
+        return False
+    try:
+        packages = json.loads((modules / ".package-lock.json").read_text())["packages"]
+        return isinstance(packages, dict) and bool(packages) and all(
+            not Path(name).is_absolute() and ".." not in Path(name).parts
+            and (release / name / "package.json").is_file() for name in packages)
+    except (OSError, KeyError, ValueError, TypeError):
+        return False
+
+
 def run(*args, timeout=30, check=True):
     # Never include child output in an exception: providers/env loaders can print credentials.
     p = subprocess.run([str(a) for a in args], capture_output=True, text=True, timeout=timeout)
@@ -135,9 +166,10 @@ class Host:
             fingerprints = lambda folder: {str(f.relative_to(folder)): sha(f) for f in folder.rglob("*.sql")}
             if fingerprints(previous) != fingerprints(current):
                 raise Incomplete("Database migrations differ from the serving API; prepare a separately reviewed compatible migration")
+        check_install_paths(release)
         prepared = release / ".online-prepared.json"
         metadata = json.loads(prepared.read_text()) if prepared.exists() else {}
-        built = metadata.get("revision") == expected and metadata.get("lock") == sha(release / "package-lock.json") and (release / "apps/web/build/server/index.js").is_file()
+        built = metadata.get("revision") == expected and metadata.get("lock") == sha(release / "package-lock.json") and (release / "apps/web/build/server/index.js").is_file() and installed(release)
         previous_web = old["web"]["cwd"] if old else None
         if built and (not old or previous_web == str(release / "apps/web") or metadata.get("assetsFrom") == previous_web):
             return  # Reuse is read-only, including an online same-version restart.
@@ -149,6 +181,8 @@ class Host:
             except (FileNotFoundError, PermissionError):
                 pass
         if not built:
+            # A failed build must not leave a previous marker eligible for reuse.
+            prepared.unlink(missing_ok=True)
             run("npm", "ci", "--prefix", release, "--no-audit", "--no-fund", timeout=600)
             p = subprocess.run(["npm", "run", "build", "-w", "@aihot/web"], cwd=release, capture_output=True, timeout=600)
             if p.returncode: raise Incomplete("Web build failed; old release is still serving")
@@ -162,6 +196,8 @@ class Host:
                         if not dest.exists():
                             dest.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(src, dest)
+        if not installed(release):
+            raise Incomplete("Missing installed npm metadata or package; release not prepared")
         atomic(prepared, {"revision": expected, "lock": sha(release / "package-lock.json"), "assetsFrom": previous_web})
 
     def install(self, r):

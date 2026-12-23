@@ -177,6 +177,57 @@ class OnlineReleaseTests(unittest.TestCase):
         override.write_text("RESEARCH_SEMANTIC_MODEL=fixture\n"); override.chmod(0o644)
         with self.assertRaises(m.Incomplete): host.config_id(str(override))
 
+    def test_shared_installation_is_never_modified(self):
+        candidate = self.root.resolve() / "releases/candidate"
+        backend = candidate / "packages/backend"
+        backend.mkdir(parents=True)
+        (candidate / "REVISION").write_text(SHA)
+        (candidate / "package.json").write_text('{"workspaces":["packages/*"]}')
+        marker = candidate / ".online-prepared.json"
+        marker.write_text("{}")
+        protected = self.root / "standby"
+        protected.mkdir()
+        (protected / "keep").write_text("used")
+        for root in (candidate, backend):
+            link = root / "node_modules"
+            link.symlink_to(protected, target_is_directory=True)
+            with patch.object(m, "run") as install:
+                with self.assertRaisesRegex(m.Incomplete, "Shared installation"):
+                    m.Host(self.root).prepare(candidate, SHA, None)
+                install.assert_not_called()
+            self.assertEqual(marker.read_text(), "{}")
+            self.assertEqual((protected / "keep").read_text(), "used")
+            link.unlink()
+
+    def test_reuse_requires_installed_dependencies(self):
+        host = m.Host(self.root)
+        release = self.root.resolve() / "releases/archive"
+        build = release / "apps/web/build/server/index.js"
+        build.parent.mkdir(parents=True)
+        build.write_text("ok")
+        (release / "REVISION").write_text(SHA)
+        lock = release / "package-lock.json"
+        lock.write_text("{}")
+        metadata = {"revision": SHA, "lock": m.sha(lock)}
+        marker = release / ".online-prepared.json"
+        m.atomic(marker, metadata)
+        with patch.object(m, "run", side_effect=m.Incomplete("needs install")) as install:
+            with self.assertRaisesRegex(m.Incomplete, "needs install"):
+                host.prepare(release, SHA, None)
+            self.assertEqual(install.call_args.args[:2], ("npm", "ci"))
+            package = release / "node_modules/foo/package.json"
+            package.parent.mkdir(parents=True)
+            package.write_text('{"version":"1.0.0"}')
+            (release / "node_modules/.package-lock.json").write_text(
+                json.dumps({"packages": {"node_modules/foo": {"version": "1.0.0"}}}))
+            m.atomic(marker, metadata)
+            install.reset_mock()
+            host.prepare(release, SHA, None)
+            install.assert_not_called()
+            package.unlink()
+            with self.assertRaisesRegex(m.Incomplete, "needs install"):
+                host.prepare(release, SHA, None)
+
     def test_prepared_marker_does_not_bypass_schema_compatibility(self):
         host = m.Host(self.root)
         candidate = self.root / "releases/new"; candidate.mkdir(parents=True)
