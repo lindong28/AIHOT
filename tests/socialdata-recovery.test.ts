@@ -229,6 +229,48 @@ test("rolling budget waits for the latest blocking release, including lower limi
   await paidRequest({ service, purpose: "test", identity: "released" }, async () => ({ response: {} }));
 });
 
+test("only explicit tweet privacy stops a monitor parent chain, with reusable evidence", async () => {
+  const { getTweet } = await import("@aihot/backend/providers/socialdata");
+  const { ProviderRejectedError } = await import("@aihot/backend/providers/receipts");
+  const observed = "Forbidden: Requested resource cannot be viewed due to user's privacy settings";
+  const lookup = (id: string, subject = T, purpose = "monitor.context") => getTweet(id, { subject, purpose });
+  for (const [i, message] of [observed, "Tweet not available"].entries()) {
+    const id = T + "restricted" + i;
+    answer = () => new Reply(403, { status: "error", message });
+    const hits = api.hits();
+    assert.equal(await lookup(id), null);
+    assert.equal(await lookup(id, T + "other"), null);
+    assert.equal(api.hits(), hits + 1);
+    const [a] = await sql`SELECT a.status,a.cost,a.usage,a.response FROM receipt_attempts a JOIN receipts r ON r.id=a.receipt_id
+      WHERE r.request->>'tweet'=${id}`;
+    assert.equal(a!.status, "received");
+    assert.equal(a!.cost, null);
+    assert.equal(a!.response, null);
+    assert.equal(a!.usage.unavailable, "private");
+    await assert.rejects(lookup(id, T, "not-monitor"), ProviderRejectedError);
+  }
+  const legacy = T + "parent";
+  const error = "socialdata HTTP 403: " + JSON.stringify({ status: "error", message: observed });
+  await assert.rejects(paidRequest({ service: "socialdata", purpose: "monitor.context", subject: T, identity: { tweet: legacy },
+    requestSummary: { tweet: legacy } }, async () => { throw new ProviderRejectedError(error, 403, false); }));
+  const oldHits = api.hits();
+  assert.equal(await lookup(legacy, T + "later"), null);
+  assert.equal(api.hits(), oldHits);
+  const [prior] = await sql`SELECT status,attempts FROM receipts WHERE request->>'tweet'=${legacy}`;
+  assert.equal(prior!.status, "failed");
+  assert.equal(prior!.attempts, 1);
+  for (const [i, response] of [new Reply(403, { status: "error", message: "Forbidden" }),
+    new Reply(403, { message: observed }), new Reply(401, { status: "error", message: observed }),
+    new Reply(429, { status: "error", message: observed })].entries()) {
+    answer = () => response;
+    await assert.rejects(lookup(T + "denied" + i), ProviderRejectedError);
+  }
+  answer = () => new Reply(404, {});
+  assert.equal(await lookup(T + "gone"), null);
+  answer = () => tweet("42");
+  assert.equal((await lookup(T + "visible"))?.id_str, "42");
+});
+
 test("empty search costs are explicitly an estimated bound, not zero billing", async () => {
   answer = () => ({ tweets: [] });
   const base = `from:empty${T}`;

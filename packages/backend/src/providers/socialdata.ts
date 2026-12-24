@@ -1,7 +1,8 @@
 // SocialData bills returned objects (with an empty-response minimum); requests share a hard budget.
 import { credential } from "../config.ts";
 import { guardedFetch } from "../lib/http-fetch.ts";
-import { paidRequest, ProviderRejectedError } from "./receipts.ts";
+import { sql } from "../db.ts";
+import { logicalKeyFor, paidRequest, ProviderRejectedError } from "./receipts.ts";
 
 export interface SdUser {
   name: string;
@@ -152,11 +153,32 @@ export async function getArticle(tweetId: string, opts: { purpose: string; subje
   return (receipt.response as SdArticle | null) ?? null;
 }
 
+// Only GET /twitter/tweets/{id} documents a private tweet as 403. Keep generic
+// authorization, balance and malformed responses on the normal rejection path.
+function privateTweet(text: string): boolean {
+  try {
+    const body = JSON.parse(text);
+    return body?.status === "error" && (body.message === "Tweet not available"
+      || body.message === "Forbidden: Requested resource cannot be viewed due to user's privacy settings");
+  } catch { return false; }
+}
+
 /** One tweet by id (context for replies and quotes). Paid; the receipt makes retries free. */
 export async function getTweet(id: string, opts: { purpose: string; subject: string }): Promise<SdTweet | null> {
   const key = apiKey();
+  const req = { service: "socialdata", purpose: opts.purpose, subject: opts.subject, identity: { tweet: id }, requestSummary: { tweet: id } };
+  const context = opts.purpose === "monitor.context";
+  if (context) {
+    // Older workers recorded the denial as failed. Reuse only the matching last attempt,
+    // without converting historical charges or redispatching for a different reply.
+    const [prior] = await sql`SELECT a.error FROM receipts r JOIN receipt_attempts a ON a.receipt_id=r.id AND a.attempt=r.attempts
+      WHERE r.logical_key=${logicalKeyFor(req)} AND r.request->>'tweet'=${id}
+        AND r.status='failed' AND a.status='failed' AND a.error=r.error`;
+    const prefix = "socialdata HTTP 403: ";
+    if (prior?.error?.startsWith(prefix) && privateTweet(prior.error.slice(prefix.length))) return null;
+  }
   const receipt = await paidRequest(
-    { service: "socialdata", purpose: opts.purpose, subject: opts.subject, identity: { tweet: id }, requestSummary: { tweet: id } },
+    req,
     async () => {
       const res = await guardedFetch(`${apiBase()}/twitter/tweets/${encodeURIComponent(id)}`, {
         headers: { authorization: `Bearer ${key}`, accept: "application/json" },
@@ -166,6 +188,9 @@ export async function getTweet(id: string, opts: { purpose: string; subject: str
       });
       const text = res.text();
       if (res.status === 404) return { response: null, usage: { tweets: 0 }, cost: null };
+      if (context && res.status === 403 && privateTweet(text)) {
+        return { response: null, usage: { tweets: 0, unavailable: "private", httpStatus: 403 }, cost: null };
+      }
       if (res.status === 402 || res.status === 401 || res.status === 403 || res.status === 400 || res.status === 422) {
         throw new ProviderRejectedError(`socialdata HTTP ${res.status}: ${text.slice(0, 200)}`, res.status, false);
       }
