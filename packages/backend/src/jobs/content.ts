@@ -236,6 +236,12 @@ export async function registerExtractionJobs(boss: PgBoss) {
       return { state };
     } catch (error) {
       const message = String(error instanceof Error ? error.message : error).slice(0, 500);
+      if (error instanceof BudgetExceededError && error.service === "socialdata") {
+        await sql`UPDATE articles SET processing_queued_at=NULL, processing_error=${`extract: ${message}`},
+          processing_retry_at=now()+make_interval(secs => ${error.retryAfterSeconds + 1})
+          WHERE id=${articleId} AND body_status='pending' AND content_discarded_at IS NULL`;
+        return { state: "retrying" };
+      }
       const [a] = await sql<{ processing_attempts: number }[]>`
         UPDATE articles SET processing_attempts = processing_attempts + 1, processing_error = ${`extract: ${message}`},
           processing_queued_at = NULL, processing_retry_at = now() + interval '10 minutes'

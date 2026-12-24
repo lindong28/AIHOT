@@ -281,3 +281,127 @@ test("empty search costs are explicitly an estimated bound, not zero billing", a
   assert.equal(receipt.usage.costLowerUsd, 0);
   assert.equal(receipt.usage.costUpperUsd, 0.0002);
 });
+
+// The clock crosses the reader's delay threshold *while* both consumers are waiting.
+test("one ordinary opening goes to an overdue blocked scan, then back to waiting news", async t => {
+  const enabled = t.mock.getter(config, "monitorScheduled", () => true);
+  const get = async (key: string) => (await sql`SELECT value FROM monitor_state WHERE key=${key}`)[0]?.value;
+  const slots = async (n: number) => sql`UPDATE budgets SET per_day = (SELECT count(*)::int FROM receipt_attempts
+    WHERE service='socialdata' AND origin='live' AND started_at > now()-interval '24 hours') + ${n}::int WHERE service='socialdata'`;
+  const age = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+  const move = async (verified: number, retry: number) => sql`UPDATE monitor_state SET value=value ||
+    ${sql.json({ lastVerifiedAt: age(verified), retryAt: age(retry) })} WHERE key='watermarks'`;
+  const news = (i: string, purpose = "source_fetch") => paidRequest({ service: "socialdata", purpose, identity: T + "turn" + i },
+    async () => ({ response: {} }));
+  await sql`DELETE FROM monitor_state WHERE key IN ('watermarks','cursor','socialdataTurn')`;
+  await sql`UPDATE monitor_posts SET processed_at=now() WHERE processed_at IS NULL`;
+  await sql`INSERT INTO monitor_state(key,value) VALUES ('cursor','{"sinceId":"123"}'),('watermarks',${sql.json({ lastVerifiedAt: age(39) })})`;
+  answer = () => ({ tweets: [] });
+  try {
+    await news("seed");
+    await slots(0);
+    const hits = api.hits();
+    await monitorTick({ force: true });
+    assert.equal(api.hits(), hits);
+    assert.ok((await get("watermarks")).retryAt);
+    await assert.rejects(news("a"), BudgetExceededError);
+    await move(41, 0);
+    await slots(2);
+    const pair = await Promise.allSettled([news("a"), news("b","x_article")]);
+    assert.equal(pair.filter(r => r.status === "fulfilled").length, 1, "parallel news may use spare capacity but leave one opening");
+    const held = pair.find(r => r.status === "rejected");
+    assert.ok(held?.reason instanceof BudgetExceededError);
+    assert.equal((await news("seed")).reused, true);
+    await monitorTick();
+    assert.equal(api.hits(), hits + 1);
+    assert.deepEqual((await get("cursor")).backlog, []);
+    assert.ok(Date.parse((await get("watermarks")).lastVerifiedAt) > Date.now() - 10_000);
+    await slots(1);
+    const blocked = () => paidRequest({ service: "socialdata", purpose: "monitor.context", identity: T + "turncontext" },
+      async () => ({ response: {} }));
+    await assert.rejects(blocked(), BudgetExceededError);
+    await news("next");
+    await assert.rejects(blocked(), BudgetExceededError);
+    await slots(1);
+    await blocked();
+
+    await monitorTick({ force: true });
+    await move(39, 0);
+    await slots(1);
+    await news("healthy");
+    await move(44, 3);
+    await slots(1);
+    await news("expired");
+    await move(45, 0);
+    await sql`UPDATE monitor_state SET value=value-'budgetWait' WHERE key='watermarks'`;
+    await slots(1);
+    await news("only-a-page-retry");
+    await monitorTick({ force: true });
+    await move(45, 0);
+    await slots(1);
+    enabled.mock.mockImplementation(() => false);
+    await news("monitor-disabled");
+    enabled.mock.mockImplementation(() => true);
+
+    // A continuation wins before another incremental scan, but never advances verification alone.
+    const verified = (await get("watermarks")).lastVerifiedAt;
+    await sql`UPDATE monitor_state SET value=${sql.json({ sinceId: "321", backlog: [
+      { query: "from:thsottiaux since_id:123", window: T, next: "cont" }] })} WHERE key='cursor'`;
+    await slots(1);
+    const q = queries.length;
+    await monitorTick();
+    assert.deepEqual(queries.slice(q), ["from:thsottiaux since_id:123"]);
+    assert.equal((await get("watermarks")).lastVerifiedAt, verified);
+    await slots(1);
+    await news("after-continuation");
+
+    // The same scarce slot must next reach a waiting parent, not yet another incremental scan.
+    const id = String(BigInt(Date.now()) * 1000n);
+    const parent = String(BigInt(id) - 1n);
+    const grandparent = String(BigInt(id) - 2n);
+    answer = () => ({ tweets: [tweet(id, parent)] });
+    await slots(1);
+    await monitorTick({ force: true });
+    assert.equal((await get("watermarks")).budgetWait, `context:${id}`);
+    await assert.rejects(news("competing", "x_article"), BudgetExceededError);
+    await move(46, 0);
+    // Two slots free up before the next tick. The parent must leave the other for news.
+    await slots(2);
+    const before = queries.length;
+    answer = () => tweet(parent, grandparent);
+    await monitorTick();
+    assert.deepEqual(queries.slice(before), [`/twitter/tweets/${parent}`]);
+    assert.equal((await get("watermarks")).budgetWait, `context:${id}`);
+    assert.ok(Date.parse((await get("watermarks")).retryAt) > Date.now());
+    // The pending article must survive a five-minute content.sweep interval.
+    assert.ok((await get("socialdataTurn")).newsUntil >= Date.now() + 5 * 60_000);
+    await move(47, 0);
+    await slots(1);
+    await monitorTick();
+    assert.equal(queries.length, before + 1, "the next opening belongs to waiting news");
+    await news("competing", "x_article");
+    await sql`DELETE FROM monitor_posts WHERE id=${id}`;
+
+    // The 48h lookback must not advance the cursor past the first 12h of a 60h outage.
+    await sql`UPDATE monitor_state SET value='{"sinceId":"100"}' WHERE key='cursor'`;
+    await sql`UPDATE monitor_state SET value=${sql.json({ lastVerifiedAt: age(60 * 60) })} WHERE key='watermarks'`;
+    const early = String(BigInt(id) + 110n);
+    const recent = String(BigInt(id) + 120n);
+    const post = (i: string, hours: number) => ({ ...tweet(i, grandparent), tweet_created_at: age(hours * 60) });
+    answer = u => ({ tweets: u.searchParams.get("query")?.includes("since_id:100")
+      ? [post(recent, 30), post(early, 50)] : [post(recent, 30)] });
+    await slots(1);
+    await monitorTick({ lookbackHours: 48 });
+    const after = await get("cursor");
+    const [stored] = await sql`SELECT count(*)::int AS n FROM monitor_posts WHERE id IN (${early},${recent})`;
+    assert.ok(stored.n === 2 || after.sinceId === "100" || after.backlog.some((b: XBacklog) => b.query === "from:thsottiaux since_id:100"),
+      "an incomplete lookback cannot lose the older incremental range");
+    await slots(1);
+    await monitorTick({ force: true });
+    const posts = await sql`DELETE FROM monitor_posts WHERE id IN (${early},${recent}) RETURNING id`;
+    assert.equal(posts.length, 2);
+  } finally {
+    await sql`DELETE FROM monitor_state WHERE key IN ('watermarks','cursor','socialdataTurn')`;
+    await sql`UPDATE budgets SET per_day=100000 WHERE service='socialdata'`;
+  }
+});

@@ -6,7 +6,7 @@
 // 4. Opted-in Gateway recovery reuses the original UUID with durable, bounded sends.
 //    A fresh generation requires explicit recovery authority and shares the JSON attempt budget.
 //    Other unknown calls still require reconciliation or the legacy direct-provider policy.
-import { activeRecovery, ordinaryAttempt, scanRecovery, spendRecovery } from "./monitor-allowance.ts";
+import { activeRecovery, ordinaryAttempt, ordinaryTurn, scanRecovery, spendRecovery } from "./monitor-allowance.ts";
 import { sql, type Db } from "../db.ts";
 import { config } from "../config.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
@@ -138,7 +138,7 @@ interface ReceiptRow {
   updated_at: Date;
 }
 
-async function checkBudget(tx: Db, { service, purpose }: ReceiptRequest): Promise<boolean> {
+async function checkBudget(tx: Db, { service, purpose }: ReceiptRequest): Promise<boolean | BudgetExceededError> {
   const [budget] = await tx<{ per_minute: number; per_hour: number; per_day: number }[]>`
     SELECT per_minute, per_hour, per_day FROM budgets WHERE service = ${service}`;
   if (!budget) return false; // default rows come with the migrations; a service an operator removed is unlimited
@@ -147,17 +147,24 @@ async function checkBudget(tx: Db, { service, purpose }: ReceiptRequest): Promis
   }
   // The limit-th newest attempt must expire before another fits. This also handles a lowered
   // limit and several exhausted windows; releasing a minute slot does not release an hour slot.
-  const blocked = await tx<{ window: string; seconds: number }[]>`
-    SELECT w.name AS window, ceil(extract(epoch FROM a.started_at + make_interval(secs => w.seconds) - now()))::int AS seconds
+  // With reserve=1 compute the wait after taking the last opening, under the same lock.
+  const windows = (reserve: 0 | 1) => tx<{ window: string; seconds: number }[]>`
+    SELECT w.name AS window, CASE WHEN w.capacity <= ${reserve} THEN w.seconds
+      ELSE ceil(extract(epoch FROM a.started_at + make_interval(secs => w.seconds) - now()))::int END AS seconds
     FROM (VALUES ('minute', 60, ${budget.per_minute}::int), ('hour', 3600, ${budget.per_hour}::int),
                  ('day', 86400, ${budget.per_day}::int)) AS w(name, seconds, capacity)
-    CROSS JOIN LATERAL (
+    LEFT JOIN LATERAL (
       SELECT started_at FROM receipt_attempts a WHERE service = ${service} AND origin = 'live'
         AND started_at > now() - make_interval(secs => w.seconds)
         ${service === "socialdata" ? tx`AND (w.name='minute' OR ${ordinaryAttempt})` : tx``}
-      ORDER BY started_at DESC OFFSET w.capacity - 1 LIMIT 1
-    ) a ORDER BY seconds DESC`;
+      ORDER BY started_at DESC OFFSET greatest(0, w.capacity - 1 - ${reserve}) LIMIT 1
+    ) a ON true WHERE a.started_at IS NOT NULL OR w.capacity <= ${reserve} ORDER BY seconds DESC`;
+  const blocked = await windows(0);
   const longest = blocked[0];
+  if (service === "socialdata") {
+    const wait = await ordinaryTurn(tx, purpose, longest?.seconds ?? 0, async () => (await windows(1))[0]?.seconds ?? 0);
+    if (wait) return new BudgetExceededError(service, "shared turn", wait);
+  }
   if (!longest) return false;
   const batch = scanRecovery.getStore();
   if (batch && service === "socialdata" && (purpose === "monitor.scan" || purpose === "monitor.context")
@@ -166,7 +173,9 @@ async function checkBudget(tx: Db, { service, purpose }: ReceiptRequest): Promis
     if (!minute) return true;
     throw new BudgetExceededError(service, minute.window, Math.max(1, minute.seconds));
   }
-  throw new BudgetExceededError(service, longest.window, Math.max(1, longest.seconds));
+  const error = new BudgetExceededError(service, longest.window, Math.max(1, longest.seconds));
+  if (service !== "socialdata") throw error;
+  return error;
 }
 
 /**
@@ -295,6 +304,7 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
         throw new ReceiptRecoveryStoppedError(existing.id, "unresolved dispatch during monitor recovery");
       }
       const extra = await checkBudget(tx, req);
+      if (extra instanceof BudgetExceededError) return { kind: "deferred" as const, error: extra };
       const [r] = await tx<{ attempts: number }[]>`
         UPDATE receipts SET status = 'pending', attempts = attempts + 1, error = NULL,
           request_id = ${req.gatewayRequestId ?? null}, request = ${tx.json((req.requestSummary ?? {}) as never)}, retry_after=NULL, updated_at = now()
@@ -307,6 +317,7 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
     if (continuationLimit !== undefined && continuationLimit < 1) throw new ReceiptRecoveryStoppedError(Number(corrections[0]?.receipt_id), 'correction generation allowance exhausted');
     if (reconsideration?.grant.consumed) throw new ReceiptRecoveryStoppedError(reconsideration.ref.receiptId, 'authorized generation consumed');
     const extra = await checkBudget(tx, req);
+    if (extra instanceof BudgetExceededError) return { kind: "deferred" as const, error: extra };
     const [row] = await tx<{ id: number }[]>`
       INSERT INTO receipts (logical_key, service, model, purpose, subject, status, request, request_id, attempts)
       VALUES (${logicalKey}, ${req.service}, ${req.model ?? null}, ${req.purpose}, ${req.subject ?? null}, 'pending',
@@ -318,6 +329,7 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
     return { kind: "call" as const, id: row!.id, attemptId, requestId: req.gatewayRequestId, outputRetry: false };
   });
 
+  if (claimed.kind === "deferred") throw claimed.error;
   if (claimed.kind === "reuse") return { receiptId: claimed.row.id, response: claimed.row.response, reused: true, attemptId: claimed.attemptId };
   if (claimed.kind === "stopped") throw new ReceiptRecoveryStoppedError(claimed.row.id);
   if (claimed.kind === "busy") throw new ReceiptBusyError(`Receipt ${claimed.row.id} is in flight`);

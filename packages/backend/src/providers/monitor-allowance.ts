@@ -2,6 +2,8 @@
 // The attempt IDs stay on the original ledger even after the extra allowance has closed.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { sql, type Db } from "../db.ts";
+import { config } from "../config.ts";
+import { MONITOR_AUTHOR, MONITOR_DELAY_MS } from "../monitor/cadence.ts";
 
 export interface ScanRecovery {
   issuedAt: string;
@@ -41,4 +43,83 @@ export async function spendRecovery(db: Db, attemptId: number) {
     WHERE key='scanRecovery' AND value=${db.json(grant as never)}
       AND (value->>'issuedAt')::timestamptz > clock_timestamp() - interval '24 hours' RETURNING key`;
   if (!rows.length) throw new Error("Monitor recovery reservation expired");
+}
+
+// Source and monitor jobs poll every minute. X article extraction rejoins via content.sweep
+// (three-minute minimum age, five-minute schedule, one minute for pickup).
+const TURN_MS = 2 * 60_000;
+const ARTICLE_TURN_MS = (3 + 5 + 1) * 60_000;
+interface Turn {
+  waitingUntil?: number;
+  articleUntil?: number;
+  newsUntil?: number;
+  served?: string;
+}
+
+interface Wait {
+  lastVerifiedAt?: string;
+  retryAt?: string;
+  budgetWait?: string;
+}
+
+async function readyMonitor(db: Db, w: Wait, turn: Turn, now: number): Promise<boolean> {
+  if (!w.budgetWait || !w.retryAt || w.retryAt === turn.served || !config.monitorScheduled) return false;
+  const due = Date.parse(w.retryAt);
+  if (!(now >= due - 60_000 && now < due + TURN_MS && now - Date.parse(w.lastVerifiedAt ?? "") > MONITOR_DELAY_MS)) return false;
+  if (await activeRecovery(db)) return false;
+  const [cursor] = await db<{ value: { backlog?: { error?: string }[] } }[]>`
+    SELECT value FROM monitor_state WHERE key='cursor'`;
+  const backlog = cursor?.value.backlog ?? [];
+  if (w.budgetWait === "scan") return backlog.some(b => !b.error);
+  if (backlog.length) return false;
+  const [head] = await db`SELECT id, raw->>'contextPending' AS pending, raw->'tweet'->>'in_reply_to_status_id_str' AS parent
+    FROM monitor_posts WHERE processed_at IS NULL AND author=${MONITOR_AUTHOR} ORDER BY published_at,id LIMIT 1`;
+  return !!head?.parent && head.pending === "true" && w.budgetWait === `context:${head.id}`;
+}
+
+// Under the provider's transaction lock, after reuse/authorization checks and before startAttempt.
+// Return only a delay. The caller commits a waiting claim without creating a receipt or dispatch.
+export async function ordinaryTurn(db: Db, purpose: string, blocked: number, afterTaking: () => Promise<number>): Promise<number> {
+  const news = purpose === "source_fetch" || purpose === "x_article";
+  const monitor = purpose === "monitor.scan" || purpose === "monitor.context";
+  if (scanRecovery.getStore() || (!news && !monitor) || (monitor && blocked)) return 0;
+  const [row] = await db<{ turn: Turn | null; watermarks: Wait | null }[]>`
+    SELECT (SELECT value FROM monitor_state WHERE key='socialdataTurn') AS turn,
+           (SELECT value FROM monitor_state WHERE key='watermarks') AS watermarks`;
+  const turn = row?.turn ?? {};
+  const w = row?.watermarks ?? {};
+  const now = Date.now();
+  const save = async (value: Turn) => db`
+    INSERT INTO monitor_state (key,value) VALUES ('socialdataTurn',${db.json(value as never)})
+    ON CONFLICT (key) DO UPDATE SET value=excluded.value,updated_at=now()`;
+  const markNewsWaiting = async (due: number) => {
+    const article = purpose === "x_article";
+    const key = article ? "articleUntil" : "waitingUntil";
+    const until = due + (article ? ARTICLE_TURN_MS : TURN_MS);
+    if ((turn[key] ?? 0) < until - 1000) await save({ ...turn, [key]: until });
+  };
+  if (blocked) {
+    await markNewsWaiting(now + blocked * 1000);
+    return 0;
+  }
+  const newsDue = (turn.newsUntil ?? 0) > now;
+  const articleWaiting = (turn.articleUntil ?? 0) > now;
+  const waiting = articleWaiting || (turn.waitingUntil ?? 0) > now;
+  if (news) {
+    if (!newsDue && await readyMonitor(db, w, turn, now) && await afterTaking()) {
+      await markNewsWaiting(Date.parse(w.retryAt!));
+      return 30;
+    }
+    if (newsDue || waiting) await save({ served: turn.served });
+  } else {
+    if (newsDue && await afterTaking()) return 30;
+    if (w.budgetWait && w.retryAt && w.retryAt !== turn.served) {
+      // An actual attempt consumes this claim even on provider failure. A rollback consumes nothing.
+      // Zero means the next opening is already available, not that the other queue is empty.
+      const next = waiting && now - Date.parse(w.lastVerifiedAt ?? "") > MONITOR_DELAY_MS ? await afterTaking() : null;
+      const pickup = articleWaiting ? ARTICLE_TURN_MS : TURN_MS;
+      await save({ ...turn, served: w.retryAt, ...(next !== null ? { newsUntil: now + next * 1000 + pickup } : {}) });
+    }
+  }
+  return 0;
 }

@@ -1,6 +1,7 @@
 // Codex reset monitor read layer: the v1 codex-resets snapshot and the /codex-reset page read the
 // same events. Announcement, in-progress, confirmation and "should have landed" stay distinct;
 // passing an announced time never turns into a confirmation.
+import { MONITOR_DELAY_MS } from "./cadence.ts";
 import { addDays, beijingDate, beijingMidnight } from "@aihot/contracts/time";
 import type { CodexCalendarMark, CodexResetMonitor, CodexResetPageData, CodexResetsSnapshot } from "@aihot/contracts/monitor";
 import { sql } from "../db.ts";
@@ -181,7 +182,7 @@ function monitorJson(state: Map<string, any>, counts: { pending: number; review:
   const verified = w.lastVerifiedAt ? Date.parse(w.lastVerifiedAt) : NaN;
   const held = Number(state.get("held")?.count ?? 0);
   const age = now - verified;
-  const status: CodexResetMonitor["status"] = !Number.isFinite(verified) ? "unknown" : age <= 40 * 60_000 ? "healthy" : age <= 3 * 3600_000 ? "delayed" : "attention";
+  const status: CodexResetMonitor["status"] = !Number.isFinite(verified) ? "unknown" : age <= MONITOR_DELAY_MS ? "healthy" : age <= 3 * 3600_000 ? "delayed" : "attention";
   return {
     status,
     lastAttemptAt: bjIso(w.lastAttemptAt),

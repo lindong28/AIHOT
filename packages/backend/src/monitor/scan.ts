@@ -13,8 +13,9 @@ import { applyRecognition } from "./assemble.ts";
 import { recognizePost, type ContextInput, type OpenEventInput } from "./recognize.ts";
 import { bjIso, codexResetsSnapshot, MONITOR_PAGE_URL } from "./read.ts";
 import { SITE } from "@aihot/industry/site";
+import { MONITOR_AUTHOR as AUTHOR } from "./cadence.ts";
 
-export const AUTHOR = "thsottiaux";
+export { AUTHOR };
 const NORMAL_EVERY_MS = 5 * 60_000;
 const HOT_EVERY_MS = 3 * 60_000;
 const MAX_PAGES = 5;
@@ -114,7 +115,7 @@ export async function collectPosts(opts: { lookbackHours?: number; resumeOnly?: 
   const backlog = cursor.backlog ?? [];
   if (since) backlog.push({ query: `from:${AUTHOR} since_time:${since}`, next: null, window: started.toISOString() });
   const read = await readXSearch(`from:${AUTHOR}`, {
-    lastId: cursor.sinceId, backlog, subject: `x:${AUTHOR}`, purpose: "monitor.scan", initialPages: MAX_PAGES, maxPages: opts.resumeOnly ? MAX_PAGES : 1, maxBacklogPages: 1, resumeOnly: opts.resumeOnly,
+    lastId: cursor.sinceId, backlog, subject: `x:${AUTHOR}`, purpose: "monitor.scan", initialPages: MAX_PAGES, maxPages: opts.resumeOnly && scanRecovery.getStore() ? MAX_PAGES : 1, maxBacklogPages: 1, resumeOnly: opts.resumeOnly,
     window: started.toISOString(),
     checkpoint: async (tweets, state) => {
       for (const t of tweets) stored += await storePost(t);
@@ -122,7 +123,8 @@ export async function collectPosts(opts: { lookbackHours?: number; resumeOnly?: 
     },
   });
   const retry = read.retryAfterSeconds ?? (read.backlog.some((b) => !b.error) ? 60 : null);
-  await touchWatermarks({ ...(opts.resumeOnly ? {} : { lastCollectedAt: started.toISOString() }), retryAt: retry ? new Date(Date.now() + (retry + 1) * 1000).toISOString() : "" });
+  await touchWatermarks({ ...(opts.resumeOnly ? {} : { lastCollectedAt: started.toISOString() }), retryAt: retry ? new Date(Date.now() + (retry + 1) * 1000).toISOString() : "",
+    budgetWait: read.retryAfterSeconds && !scanRecovery.getStore() ? "scan" : "" });
   return { stored, pages: read.pages + read.backlogPages };
 }
 
@@ -171,7 +173,7 @@ function resetCard(eventId: string, action: "announce" | "confirm", snapshot: Aw
  * posts may relate to this one); the post is retried next tick, and ops.alerts reports a post stuck
  * for long, which an admin can then skip.
  */
-export async function processPending(limit = 20, maxHydrated = 1): Promise<{ processed: number; failed: number }> {
+export async function processPending(limit = 20, maxHydrated = 1): Promise<{ processed: number; failed: number; waitingForContext?: boolean }> {
   // SQL publication order is insufficient while an older announce may still be in an unread page.
   if ((await getState<{ backlog?: XBacklog[] }>("cursor"))?.backlog?.length) return { processed: 0, failed: 0 };
   const posts = await sql<{ id: string; text: string; published_at: Date; raw: { tweet?: SdTweet; contextPending?: boolean; context?: Array<ContextInput & { url: string }> } | null }[]>`
@@ -198,7 +200,13 @@ export async function processPending(limit = 20, maxHydrated = 1): Promise<{ pro
       processed++;
       await sql`DELETE FROM monitor_state WHERE key = ${`failures:${p.id}`}`;
     } catch (error) {
-      if (error instanceof BudgetExceededError) break;
+      if (error instanceof BudgetExceededError) {
+        if (error.service === "socialdata" && !scanRecovery.getStore()) {
+          await waitForBudget(error, `context:${p.id}`);
+          return { processed, failed, waitingForContext: true };
+        }
+        break;
+      }
       failed++;
       const prev = (await getState<{ count: number; since: string }>(`failures:${p.id}`)) ?? { count: 0, since: new Date().toISOString() };
       await setState(`failures:${p.id}`, { count: prev.count + 1, since: prev.since, error: String(error).slice(0, 300) });
@@ -312,11 +320,22 @@ async function recoverScan(grant: ScanRecovery) {
   return { ...collected, ...result, pushed, pending, backlog: (await getState<typeof cursor>("cursor"))!.backlog.length, verifiedAt, recovering: true, skipped: false };
 }
 
+async function waitForBudget(error: BudgetExceededError, budgetWait: string) {
+  await touchWatermarks({ budgetWait, retryAt: new Date(Date.now() + (error.retryAfterSeconds + 1) * 1000).toISOString() });
+}
+
 async function runMonitorTick(opts: { force?: boolean; lookbackHours?: number }) {
   const lookback = await getState<{ since: number; window: string }>("lookbackPending");
   if (lookback) {
     const cursor = (await getState<{ sinceId: string | null; backlog?: XBacklog[] }>("cursor")) ?? { sinceId: null };
-    cursor.backlog = [...(cursor.backlog ?? []), { query: `from:${AUTHOR} since_time:${lookback.since}`, next: null, window: lookback.window }];
+    // A time-limited lookback can find a newer ID without covering the entire outage.
+    // Persist the incremental boundary in the same checkpoint, including across a restart.
+    const query = cursor.sinceId ? `from:${AUTHOR} since_id:${cursor.sinceId}` : `from:${AUTHOR}`;
+    cursor.backlog ??= [];
+    if (!cursor.backlog.some(b => !b.error && b.query === query)) {
+      cursor.backlog.push({ query, next: null, window: lookback.window, ...(!cursor.sinceId ? { initialRemaining: MAX_PAGES } : {}) });
+    }
+    cursor.backlog.push({ query: `from:${AUTHOR} since_time:${lookback.since}`, next: null, window: lookback.window });
     await sql.begin(async (tx) => {
       await tx`INSERT INTO monitor_state (key, value) VALUES ('cursor', ${tx.json(cursor as never)})
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
@@ -325,17 +344,43 @@ async function runMonitorTick(opts: { force?: boolean; lookbackHours?: number })
   }
   if (!opts.force && !lookback && !(await scanDue())) return { skipped: true };
   const started = new Date();
+  const cursor = await getState<{ sinceId: string | null; backlog?: XBacklog[] }>("cursor");
+  const wait = (await getState<{ budgetWait?: string }>("watermarks"))?.budgetWait;
+  // A single opening must make progress on the blocked work. A fresh search before
+  // every continuation or parent can otherwise consume every opening on its own.
+  const contextFirst = !cursor?.backlog?.length && wait?.startsWith("context:");
+  const first = cursor?.backlog?.find(b => !b.error);
+  const latest = cursor?.sinceId ? `from:${AUTHOR} since_id:${cursor.sinceId}` : `from:${AUTHOR}`;
+  // New lookbacks (including old workers' single checkpoints) still need a live increment.
+  const resumeOnly = !!first && (!!first.next || (first.query !== latest && wait === "scan"));
+  let result: Awaited<ReturnType<typeof processPending>> | undefined;
   let collected = { stored: 0, pages: 0 };
+  let checked = false;
   try {
-    collected = await collectPosts();
+    if (contextFirst) {
+      result = await processPending();
+      if (!result.waitingForContext) await touchWatermarks({ budgetWait: "", retryAt: "" });
+    }
+    if (!result?.waitingForContext) {
+      collected = await collectPosts({ resumeOnly });
+      checked = !resumeOnly;
+      if (resumeOnly && !(await getState<typeof cursor>("cursor"))?.backlog?.length) {
+        // Clearing an old continuation alone cannot verify the interval since its first page.
+        await touchWatermarks({ retryAt: new Date(Date.now() + 60_000).toISOString() });
+      }
+    }
   } catch (error) {
-    if (!(error instanceof BudgetExceededError)) throw error;
-    await touchWatermarks({ retryAt: new Date(Date.now() + (error.retryAfterSeconds + 1) * 1000).toISOString() });
+    if (!(error instanceof BudgetExceededError)) {
+      await touchWatermarks({ budgetWait: "" });
+      throw error;
+    }
+    await waitForBudget(error, "scan");
   }
-  const result = await processPending();
+  result ??= await processPending();
   const pushed = await flushResetPushes();
   const [pending] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM monitor_posts WHERE processed_at IS NULL AND author = ${AUTHOR}`;
   const backlog = (await getState<{ backlog?: XBacklog[] }>("cursor"))?.backlog?.length ?? 0;
-  if (!pending?.n && !backlog) await touchWatermarks({ lastVerifiedAt: started.toISOString() });
-  return { ...collected, ...result, pushed, pending: pending?.n ?? 0, backlog, verifiedAt: pending?.n || backlog ? null : bjIso(started) };
+  const verified = checked && !pending?.n && !backlog;
+  if (verified) await touchWatermarks({ lastVerifiedAt: started.toISOString() });
+  return { ...collected, ...result, pushed, pending: pending?.n ?? 0, backlog, verifiedAt: verified ? bjIso(started) : null };
 }

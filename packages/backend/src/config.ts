@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { parseEnv } from "node:util";
+import { FEATURES } from "@aihot/industry/features";
 import { SITE } from "@aihot/industry/site";
 
 export const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
@@ -34,6 +35,10 @@ function bool(name: string, fallback: boolean): boolean {
 
 
 export const config = {
+  get monitorScheduled() {
+    return process.env.COLLECT_ENABLED !== "false" && FEATURES.codexResetMonitor
+      && !!(credential("collectors", "SOCIALDATA_API_KEY") ?? credential("collectors", "SOCIAL_DATA_API_KEY"));
+  },
   databaseUrl: str("DATABASE_URL", "postgres://127.0.0.1:5432/aihot"),
   // Enable only after all receipt readers support receipt_response().
   receiptSingleCopy: bool("RECEIPT_SINGLE_COPY", false),

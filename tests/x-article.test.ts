@@ -68,6 +68,21 @@ test("a post that links an X Article waits for extraction, which brings the arti
   const [queued] = await sql<{ name: string }[]>`SELECT name FROM pgboss.job WHERE singleton_key = ${id} ORDER BY created_on DESC LIMIT 1`;
   assert.equal(queued?.name, "content.extract-body", "the article comes before judging");
 
+  // A budget deferral is not a failed extraction, even on the last retry.
+  const { registerExtractionJobs } = await import("@aihot/backend/jobs/content");
+  let extract!: (jobs: { data: { articleId: string } }[]) => Promise<unknown>;
+  await registerExtractionJobs({ work: (_name: string, _options: unknown, run: typeof extract) => { extract = run; } } as never);
+  await sql`UPDATE articles SET processing_attempts=2 WHERE id=${id}`;
+  await sql`UPDATE budgets SET per_day=1 WHERE service='socialdata'`;
+  try {
+    await extract([{ data: { articleId: id } }]);
+    const [waiting] = await sql`SELECT body_status,processing_attempts,processing_retry_at > now() AS waiting FROM articles WHERE id=${id}`;
+    assert.deepEqual(waiting, { body_status: "pending", processing_attempts: 2, waiting: true });
+    assert.equal(articleCalls.length, 0);
+  } finally {
+    await sql`UPDATE budgets SET per_day=100000 WHERE service='socialdata'`;
+    await sql`UPDATE articles SET processing_attempts=0,processing_retry_at=NULL WHERE id=${id}`;
+  }
   assert.equal(await extractArticleBody(id), "ok");
   assert.deepEqual(articleCalls.filter((c) => c === WITH_ARTICLE), [WITH_ARTICLE], "looked up by the post's own id, not the link's number");
   const [a] = await sql<{ title: string; body_text: string; body_status: string; revision: number; x_article: { title: string; text: string } }[]>`
