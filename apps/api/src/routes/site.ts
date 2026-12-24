@@ -88,7 +88,7 @@ export async function parseFilters(q: Record<string, string>): Promise<FilterPar
 
 export function registerSite(app: FastifyInstance) {
   app.get("/api/site/sources", siteHandler(async (req, reply) => {
-    return sendJsonWithEtag(req, reply, await loadSourceDirectory(new Date(), newsScope(req, 'all')), { etagPrefix: "sources", cacheControl: "public, max-age=60, s-maxage=60" });
+    return sendJsonWithEtag(req, reply, await loadSourceDirectory(undefined, newsScope(req, 'all')), { etagPrefix: "sources", cacheControl: "public, max-age=60, s-maxage=60" });
   }));
   for (const path of ["/api/site/sources/:group", "/api/site/sources/:group/:key"]) app.get(path, siteHandler(async (req, reply) => {
     const { group, key } = req.params as { group: string; key?: string };

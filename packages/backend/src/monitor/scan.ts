@@ -5,6 +5,7 @@
 import { sql } from "../db.ts";
 import { shutdownSignal } from "../jobs/queue.ts";
 import { getTweet, tweetText, type SdTweet } from "../providers/socialdata.ts";
+import { activeRecovery, scanRecovery, type ScanRecovery } from "../providers/monitor-allowance.ts";
 import { BudgetExceededError } from "../providers/receipts.ts";
 import { readXSearch, type XBacklog } from "../sources/x.ts";
 import { deliverContent } from "../notify/deliver.ts";
@@ -69,7 +70,7 @@ async function storePost(t: SdTweet) {
 }
 
 /** Collects new posts (or a lookback window) and stores them before moving the cursor. */
-export async function collectPosts(opts: { lookbackHours?: number } = {}): Promise<{ stored: number; pages: number }> {
+export async function collectPosts(opts: { lookbackHours?: number; resumeOnly?: boolean } = {}): Promise<{ stored: number; pages: number }> {
   const started = new Date();
   await touchWatermarks({ lastAttemptAt: started.toISOString() });
   let cursor = await getState<{ sinceId: string | null; backlog?: XBacklog[] }>("cursor");
@@ -113,7 +114,7 @@ export async function collectPosts(opts: { lookbackHours?: number } = {}): Promi
   const backlog = cursor.backlog ?? [];
   if (since) backlog.push({ query: `from:${AUTHOR} since_time:${since}`, next: null, window: started.toISOString() });
   const read = await readXSearch(`from:${AUTHOR}`, {
-    lastId: cursor.sinceId, backlog, subject: `x:${AUTHOR}`, purpose: "monitor.scan", initialPages: MAX_PAGES, maxPages: 1, maxBacklogPages: 1,
+    lastId: cursor.sinceId, backlog, subject: `x:${AUTHOR}`, purpose: "monitor.scan", initialPages: MAX_PAGES, maxPages: opts.resumeOnly ? MAX_PAGES : 1, maxBacklogPages: 1, resumeOnly: opts.resumeOnly,
     window: started.toISOString(),
     checkpoint: async (tweets, state) => {
       for (const t of tweets) stored += await storePost(t);
@@ -121,7 +122,7 @@ export async function collectPosts(opts: { lookbackHours?: number } = {}): Promi
     },
   });
   const retry = read.retryAfterSeconds ?? (read.backlog.some((b) => !b.error) ? 60 : null);
-  await touchWatermarks({ lastCollectedAt: started.toISOString(), retryAt: retry ? new Date(Date.now() + (retry + 1) * 1000).toISOString() : "" });
+  await touchWatermarks({ ...(opts.resumeOnly ? {} : { lastCollectedAt: started.toISOString() }), retryAt: retry ? new Date(Date.now() + (retry + 1) * 1000).toISOString() : "" });
   return { stored, pages: read.pages + read.backlogPages };
 }
 
@@ -170,7 +171,7 @@ function resetCard(eventId: string, action: "announce" | "confirm", snapshot: Aw
  * posts may relate to this one); the post is retried next tick, and ops.alerts reports a post stuck
  * for long, which an admin can then skip.
  */
-export async function processPending(limit = 20): Promise<{ processed: number; failed: number }> {
+export async function processPending(limit = 20, maxHydrated = 1): Promise<{ processed: number; failed: number }> {
   // SQL publication order is insufficient while an older announce may still be in an unread page.
   if ((await getState<{ backlog?: XBacklog[] }>("cursor"))?.backlog?.length) return { processed: 0, failed: 0 };
   const posts = await sql<{ id: string; text: string; published_at: Date; raw: { tweet?: SdTweet; contextPending?: boolean; context?: Array<ContextInput & { url: string }> } | null }[]>`
@@ -183,9 +184,9 @@ export async function processPending(limit = 20): Promise<{ processed: number; f
     if (shutdownSignal.signal.aborted) break; // later posts wait for the next tick, in order
     try {
       if (p.raw?.contextPending && p.raw.tweet) {
-        // One post per turn, at most two ancestors: the monitor cannot consume the whole
+        // Normally one reply per turn, with up to two ancestors. Keep sharing the
         // ten-request minute while the source queues are waiting. Cached ancestors cost nothing.
-        if (p.raw.tweet.in_reply_to_status_id_str && hydrated >= 1) break;
+        if (p.raw.tweet.in_reply_to_status_id_str && hydrated >= maxHydrated) break;
         const context = await contextOf(p.raw.tweet, `x:${p.id}`);
         p.raw = { ...p.raw, contextPending: false, context };
         await sql`UPDATE monitor_posts SET raw = ${sql.json(p.raw as never)},
@@ -258,11 +259,57 @@ export async function monitorTick(opts: { force?: boolean; lookbackHours?: numbe
       if (result.failed || !result.processed) throw new Error('Monitor recovery did not finish');
       return { ...result, skipped: false };
     }
+    const grant = await activeRecovery(sql);
+    if (grant) return await scanRecovery.run(grant.issuedAt, () => recoverScan(grant));
     return await runMonitorTick(opts);
   } finally {
     try { if (acquired) await lock`SELECT pg_advisory_unlock(hashtext('monitor.collect-recognize'))`; }
     finally { lock.release(); }
   }
+}
+
+// This branch runs under the normal monitor lock. Only the operator's original windows and
+// their pending posts are eligible. A daily lookback received during recovery remains pending.
+async function recoverScan(grant: ScanRecovery) {
+  const cursor = await getState<{ sinceId: string; backlog: XBacklog[] }>("cursor");
+  if (!cursor?.sinceId || !Array.isArray(cursor.backlog) || cursor.backlog.some(b =>
+    !b.window || !grant.windows.includes(b.window) && b.window !== grant.finalWindow ||
+    !b.query.startsWith(`from:${AUTHOR} `) || b.error)) throw new Error("Monitor recovery cursor changed or requires repair");
+
+  let collected = { pages: 0, stored: 0 };
+  if (cursor.backlog.length) {
+    try {
+      collected = await collectPosts({ resumeOnly: true });
+    } catch (error) {
+      if (!(error instanceof BudgetExceededError)) throw error;
+      await touchWatermarks({ retryAt: new Date(Date.now() + (error.retryAfterSeconds + 1) * 1000).toISOString() });
+    }
+  }
+  const backlog = (await getState<typeof cursor>("cursor"))!.backlog.length;
+  const result = backlog ? { processed: 0, failed: 0 } : await processPending(20, 4);
+  const [row] = await sql`SELECT count(*)::int AS n FROM monitor_posts WHERE processed_at IS NULL AND author=${AUTHOR}`;
+  const pending = Number(row!.n);
+  let verifiedAt: string | null = null;
+  if (!pending && !backlog && !result.failed) {
+    if (!grant.finalWindow) {
+      // Commit a single final incremental query together with its identity. Never buy another
+      // "fresh" search just because a previous worker exited between collection and recognition.
+      await sql.begin(async tx => {
+        const current = await activeRecovery(tx);
+        if (!current || current.issuedAt !== grant.issuedAt) return;
+        const window = new Date().toISOString();
+        const [saved] = await tx`SELECT value FROM monitor_state WHERE key='cursor' FOR UPDATE`;
+        const b = { query: `from:${AUTHOR} since_id:${saved!.value.sinceId}`, next: null, window };
+        await tx`UPDATE monitor_state SET value=jsonb_set(value,'{backlog}',${tx.json([b])}),updated_at=now() WHERE key='cursor'`;
+        await tx`UPDATE monitor_state SET value=value || ${tx.json({ finalWindow: window })},updated_at=now() WHERE key='scanRecovery'`;
+      });
+    } else {
+      await touchWatermarks({ lastVerifiedAt: grant.finalWindow, lastCollectedAt: grant.finalWindow, retryAt: "" });
+      verifiedAt = bjIso(new Date(grant.finalWindow));
+    }
+  }
+  const pushed = await flushResetPushes();
+  return { ...collected, ...result, pushed, pending, backlog: (await getState<typeof cursor>("cursor"))!.backlog.length, verifiedAt, recovering: true, skipped: false };
 }
 
 async function runMonitorTick(opts: { force?: boolean; lookbackHours?: number }) {

@@ -17,6 +17,18 @@ const tweetBase = BigInt(Date.now()) * 1000n;
 const name = `来源测试公众号-${T}`;
 const clock = new Date('2098-10-06T00:00:00Z');
 const app = await buildApp();
+test("overlapping public source reads share work only for matching scope and only while running", async () => {
+  const [a, b, selected, exact] = await Promise.all([
+    loadSourceDirectory(), loadSourceDirectory(), loadSourceDirectory(undefined, "selected"), loadSourceDirectory(clock),
+  ]);
+  assert.ok(a === b);
+  assert.ok(a !== selected && a !== exact && a !== await loadSourceDirectory());
+  const [first, twice, other] = await Promise.all([
+    loadSourcePage("wechat", mp, "all", 1), loadSourcePage("wechat", mp, "all", 1), loadSourcePage("wechat", mp, "selected", 1),
+  ]);
+  assert.ok(first && first === twice && first !== other);
+  assert.ok(first !== await loadSourcePage("wechat", mp, "all", 1));
+});
 test('public source routes are owned by web and never redirect to the admin area', () => {
   for (const path of ['/sources', '/sources/wechat', '/sources/x/example']) {
     assert.equal(resolveRedirect(path, ''), null);

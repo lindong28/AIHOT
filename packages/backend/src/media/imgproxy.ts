@@ -30,10 +30,37 @@ export function proxyExpiry(nowMs = Date.now(), lifetimeSeconds = LIFETIME_SECON
   return Math.ceil((nowMs / 1000 + lifetimeSeconds) / WINDOW_SECONDS) * WINDOW_SECONDS;
 }
 
+// Only the reader's signing boundary unwraps feed mirrors. Never send the wrapper key to a
+// browser or to the original host. The normal guarded fetch still checks each destination.
+function readerImage(url: string): string | null {
+  if (/^http:\/\/127\.0\.0\.1:\d+\/img-proxy\/?\?/i.test(url)) {
+    try {
+      const wrapper = new URL(url.replaceAll("&amp;", "&"));
+      const targets = wrapper.searchParams.getAll("u");
+      if (targets.length !== 1) return null;
+      const target = new URL(targets[0]!);
+      if (target.origin !== "https://mmbiz.qpic.cn" || target.username || target.password) return null;
+      return target.href;
+    } catch { return null; }
+  }
+  if (url.startsWith("https://nitter.net/pic/")) {
+    // Archived X attachments refer to an encoded path on pbs, not an arbitrary destination.
+    try {
+      const path = decodeURIComponent(url.slice("https://nitter.net/pic/".length));
+      if (/^(?:media|card_img|amplify_video_thumb|ext_tw_video_thumb)\/(?:[\w-]+\/)*[\w-]+\.(?:jpe?g|png|webp|gif)$/i.test(path)) {
+        return "https://pbs.twimg.com/" + path;
+      }
+    } catch { /* Keep unrelated mirror URLs unchanged. */ }
+  }
+  return url;
+}
+
 export function proxiedImage(url: string | null | undefined, mode: ProxyMode, absolute = false, nowMs = Date.now(), lifetimeSeconds = LIFETIME_SECONDS): string | null {
   if (!url) return null;
   if (url.startsWith("data:")) return url;
   if (!/^https?:\/\//i.test(url)) return null;
+  url = readerImage(url);
+  if (!url) return null;
   const exp = proxyExpiry(nowMs, lifetimeSeconds);
   const path = `/api/img-proxy?u=${encodeURIComponent(url)}&mode=${mode}&exp=${exp}&sig=${signature(url, mode, exp).slice(0, SIG_HEX)}`;
   return absolute ? `${config.siteUrl}${path}` : path;
@@ -42,7 +69,9 @@ export function proxiedImage(url: string | null | undefined, mode: ProxyMode, ab
 /** Browser source candidates, each independently signed with the same expiry boundary. */
 export function proxiedImageSet(url: string | null | undefined, kind: ResponsiveImageKind, absolute = false, nowMs = Date.now(), lifetimeSeconds = LIFETIME_SECONDS): string | null {
   if (!url || !/^https?:\/\//i.test(url)) return null;
-  return RESPONSIVE_MODES[kind].map((mode) => `${proxiedImage(url, mode, absolute, nowMs, lifetimeSeconds)} ${IMAGE_WIDTHS[mode]}w`).join(", ");
+  const source = readerImage(url);
+  if (!source) return null;
+  return RESPONSIVE_MODES[kind].map((mode) => `${proxiedImage(source, mode, absolute, nowMs, lifetimeSeconds)} ${IMAGE_WIDTHS[mode]}w`).join(", ");
 }
 
 export type VerifyResult = { ok: true; url: string; mode: string } | { ok: false; reason: "missing" | "expired" | "bad-signature" | "bad-url" };
@@ -58,7 +87,9 @@ export function verifyProxyRequest(params: { u?: string; mode?: string; exp?: st
   const given = Buffer.from(new RegExp(`^(?:[0-9a-f]{${SIG_HEX}}|[0-9a-f]{64})$`, "i").test(sig) ? sig : "", "hex");
   const expected = Buffer.from(signature(u, mode ?? "default", exp), "hex").subarray(0, given.length);
   if (given.length === 0 || !timingSafeEqual(given, expected)) return { ok: false, reason: "bad-signature" };
-  return { ok: true, url: u, mode: mode ?? "full" };
+  // Old links were signed over the wrapper. Authenticate those exact bytes before unwrapping.
+  const url = readerImage(u);
+  return url ? { ok: true, url, mode: mode ?? "full" } : { ok: false, reason: "bad-url" };
 }
 
 /**

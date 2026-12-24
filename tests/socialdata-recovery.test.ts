@@ -135,6 +135,81 @@ test("daily lookback and normal tick cannot overwrite the same monitor cursor", 
   assert.equal((await sql`SELECT 1 FROM monitor_state WHERE key = 'lookbackPending'`).length, 0);
 });
 
+test("bounded monitor recovery finishes only frozen pages and one final increment, never spends on other work", async () => {
+  const { activeRecovery, scanRecovery } = await import("@aihot/backend/providers/monitor-allowance");
+  const { listBudgets } = await import("@aihot/backend/admin/settings");
+  const issuedAt = new Date(Date.now() - 1000).toISOString();
+  const grant = { issuedAt, verified: "previous", windows: [T], limit: 2, attemptIds: [] };
+  const cursor = { sinceId: "990", backlog: [{ query: "from:thsottiaux since_id:800", next: "resume", window: T }] };
+  const budgeted = async () => Number((await listBudgets()).find(b => b.service === "socialdata")!.used_day);
+  const get = async (key: string) => (await sql`SELECT value FROM monitor_state WHERE key=${key}`)[0]!.value;
+  const request = (purpose: string, id: string) => paidRequest({ service: "socialdata", purpose, identity: T + id }, async () => ({ response: {} }));
+  const before = queries.length;
+  await sql`UPDATE monitor_posts SET processed_at=now() WHERE processed_at IS NULL`;
+  await sql`DELETE FROM monitor_state WHERE key IN ('cursor','watermarks','lookbackPending','scanRecovery')`;
+  await sql`INSERT INTO monitor_state(key,value) VALUES ('cursor',${sql.json(cursor)}),('watermarks','{"lastVerifiedAt":"previous"}'),
+    ('lookbackPending','{"since":1234,"window":"tomorrow"}'),('scanRecovery',${sql.json(grant)})`;
+  try {
+    const { autoReleaseUnknownReceipts } = await import("@aihot/backend/admin/runs");
+    const { ReceiptRecoveryStoppedError } = await import("@aihot/backend/providers/receipts");
+    const lost = { service: "socialdata", purpose: "monitor.context", identity: T + "lost", subject: T + "lost" };
+    let sends = 0;
+    const send = () => paidRequest(lost, async () => { sends++; throw new Error("response lost"); });
+    await assert.rejects(send());
+    await sql`UPDATE receipts SET updated_at=now()-interval '31 minutes' WHERE subject=${lost.subject}`;
+    await autoReleaseUnknownReceipts();
+    const [released] = await sql`SELECT r.status AS parent, a.status AS attempt FROM receipts r JOIN receipt_attempts a
+      ON a.receipt_id=r.id AND a.attempt=r.attempts WHERE r.subject=${lost.subject}`;
+    assert.equal(released!.parent, "failed");
+    assert.equal(released!.attempt, "unknown");
+    await request("source_fetch", "base");
+    const normal = await budgeted();
+    await sql`UPDATE budgets SET per_minute=10000,per_day=${normal},per_hour=1 WHERE service='socialdata'`;
+    await assert.rejects(scanRecovery.run(issuedAt, send), ReceiptRecoveryStoppedError);
+    assert.equal(sends, 1);
+    assert.deepEqual((await get("scanRecovery")).attemptIds, []);
+    await assert.rejects(request("monitor.scan","ordinary"), BudgetExceededError);
+    await assert.rejects(scanRecovery.run(issuedAt, () => request("source_fetch","news")), BudgetExceededError);
+    answer = () => ({ tweets: [] });
+    await monitorTick();
+    assert.deepEqual(queries.slice(before), ["from:thsottiaux since_id:800"]);
+    const first = await get("scanRecovery");
+    assert.equal(first.attemptIds.length, 1);
+    assert.equal((await get("watermarks")).lastVerifiedAt, "previous");
+    assert.equal((await get("cursor")).backlog[0].window, first.finalWindow);
+    assert.equal(await budgeted(), normal);
+    await sql`UPDATE budgets SET per_minute=1 WHERE service='socialdata'`;
+    await monitorTick();
+    assert.equal((await get("scanRecovery")).attemptIds.length, 1);
+    assert.equal((await get("cursor")).backlog[0].window, first.finalWindow);
+    await sql`UPDATE budgets SET per_minute=10000 WHERE service='socialdata'`;
+    await monitorTick();
+    const finished = await get("scanRecovery");
+    assert.equal(finished.attemptIds.length, 2);
+    assert.equal((await get("watermarks")).lastVerifiedAt, first.finalWindow);
+    assert.equal((await get("lookbackPending")).window, "tomorrow");
+    assert.deepEqual(queries.slice(before), ["from:thsottiaux since_id:800","from:thsottiaux since_id:990"]);
+    assert.equal(await activeRecovery(sql), null);
+    assert.equal(await budgeted(), normal);
+    await assert.rejects(scanRecovery.run(issuedAt, () => request("monitor.context","closed")), BudgetExceededError);
+
+    // Race two context requests for one remaining reservation. Reusing a result is free.
+    await sql`UPDATE monitor_state SET value=value || ${sql.json({ limit: 3, verified: first.finalWindow })} WHERE key='scanRecovery'`;
+    const calls = await scanRecovery.run(issuedAt, () => Promise.allSettled(["a","b"].map(i => request("monitor.context",i))));
+    assert.equal(calls.filter(c => c.status === "fulfilled").length, 1);
+    const reused = await request("monitor.context", calls[0]!.status === "fulfilled" ? "a" : "b");
+    assert.equal(reused.reused, true);
+    assert.equal((await get("scanRecovery")).attemptIds.length, 3);
+    assert.equal(await budgeted(), normal);
+    await sql`UPDATE monitor_state SET value=value || '{"limit":4,"issuedAt":"2020-01-01T00:00:00Z"}'::jsonb WHERE key='scanRecovery'`;
+    assert.equal(await activeRecovery(sql), null);
+    await assert.rejects(scanRecovery.run("2020-01-01T00:00:00Z", () => request("monitor.context","old")), BudgetExceededError);
+  } finally {
+    await sql`DELETE FROM monitor_state WHERE key IN ('cursor','watermarks','lookbackPending','scanRecovery')`;
+    await sql`UPDATE budgets SET per_minute=10000,per_hour=10000,per_day=100000 WHERE service='socialdata'`;
+  }
+});
+
 test("rolling budget waits for the latest blocking release, including lower limits", async () => {
   const service = `test-budget-${T}`;
   await sql`INSERT INTO budgets (service, per_minute, per_hour, per_day) VALUES (${service}, 10, 10, 10)`;

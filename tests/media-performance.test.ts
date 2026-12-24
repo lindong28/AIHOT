@@ -143,6 +143,37 @@ test("small SVG stays vector while a large vector receives the requested browser
   assert.equal((await sharp(raster.body).metadata()).width, 720);
 });
 
+test("feed wrappers sign only the original public image, including cached links and responsive HTML", async () => {
+  const { proxiedImage, proxiedImageSet, proxyBodyImages, verifyProxyRequest, signature } = await import("@aihot/backend/media/imgproxy");
+  const now = Date.now(), exp = String(Math.floor(now / 1000) + 900);
+  const image = "https://mmbiz.qpic.cn/sz_mmbiz_png/Abc123/640?wx_fmt=png&from=app";
+  const local = "http://127.0.0.1:18480/img-proxy/?k=fixture&u=";
+  for (const [wrapped, original] of [
+    [local + encodeURIComponent(image), image],
+    [local.replace("&u=", "&amp;u=") + encodeURIComponent(image), image],
+    ["https://nitter.net/pic/media%2Fsample.jpg", "https://pbs.twimg.com/media/sample.jpg"],
+    ["https://nitter.net/pic/ext_tw_video_thumb%2F123%2Fpu%2Fimg%2Fframe.jpg", "https://pbs.twimg.com/ext_tw_video_thumb/123/pu/img/frame.jpg"],
+  ] as const) {
+    assert.equal(proxiedImage(wrapped, "full", false, now), proxiedImage(original, "full", false, now));
+    assert.equal(proxiedImageSet(wrapped, "body", false, now), proxiedImageSet(original, "body", false, now));
+    const old = { u: wrapped, mode: "full", exp, sig: signature(wrapped, "full", exp) };
+    assert.deepEqual(verifyProxyRequest(old, now), { ok: true, url: original, mode: "full" });
+    assert.equal(verifyProxyRequest({ ...old, u: original }, now).ok, false);
+    assert.equal(verifyProxyRequest(old, now + 1000000).ok, false);
+  }
+  const html = proxyBodyImages('<img width="900" src="' + local.replace("&", "&amp;") + encodeURIComponent(image) + '">');
+  assert.match(html, /mmbiz\.qpic\.cn/);
+  assert.doesNotMatch(html, /127\.0\.0\.1|fixture/);
+  for (const target of ["http://127.0.0.1/a", "https://mmbiz.qpic.cn.example.org/b", "https://user@mmbiz.qpic.cn/c", "not-a-url"]) {
+    const u = local + encodeURIComponent(target);
+    assert.equal(proxiedImage(u, "full"), null);
+    assert.equal(proxiedImageSet(u, "body"), null);
+    assert.equal(verifyProxyRequest({ u, mode: "full", exp, sig: signature(u, "full", exp) }, now).ok, false);
+  }
+  const plain = "https://images.example.org/pic/media%2Fsample.jpg";
+  assert.equal(new URL(proxiedImage(plain, "full")!, "https://example.org").searchParams.get("u"), plain);
+});
+
 test("responsive URLs and web body candidates retain exact signatures and stable expiry", async () => {
   const { proxiedImageSet, proxyBodyImages, verifyProxyRequest } = await import("@aihot/backend/media/imgproxy");
   const now = Date.parse("2026-09-28T08:00:00Z");

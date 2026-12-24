@@ -6,6 +6,7 @@
 // 4. Opted-in Gateway recovery reuses the original UUID with durable, bounded sends.
 //    A fresh generation requires explicit recovery authority and shares the JSON attempt budget.
 //    Other unknown calls still require reconciliation or the legacy direct-provider policy.
+import { activeRecovery, ordinaryAttempt, scanRecovery, spendRecovery } from "./monitor-allowance.ts";
 import { sql, type Db } from "../db.ts";
 import { config } from "../config.ts";
 import { sha256, stableJson } from "../lib/ids.ts";
@@ -137,25 +138,35 @@ interface ReceiptRow {
   updated_at: Date;
 }
 
-async function checkBudget(tx: Db, service: string): Promise<void> {
+async function checkBudget(tx: Db, { service, purpose }: ReceiptRequest): Promise<boolean> {
   const [budget] = await tx<{ per_minute: number; per_hour: number; per_day: number }[]>`
     SELECT per_minute, per_hour, per_day FROM budgets WHERE service = ${service}`;
-  if (!budget) return; // default rows come with the migrations; a service an operator removed is unlimited
+  if (!budget) return false; // default rows come with the migrations; a service an operator removed is unlimited
   if (budget.per_minute <= 0 || budget.per_hour <= 0 || budget.per_day <= 0) {
     throw new BudgetExceededError(service, "stopped", 3600);
   }
   // The limit-th newest attempt must expire before another fits. This also handles a lowered
   // limit and several exhausted windows; releasing a minute slot does not release an hour slot.
-  const [blocked] = await tx<{ window: string; seconds: number }[]>`
+  const blocked = await tx<{ window: string; seconds: number }[]>`
     SELECT w.name AS window, ceil(extract(epoch FROM a.started_at + make_interval(secs => w.seconds) - now()))::int AS seconds
     FROM (VALUES ('minute', 60, ${budget.per_minute}::int), ('hour', 3600, ${budget.per_hour}::int),
                  ('day', 86400, ${budget.per_day}::int)) AS w(name, seconds, capacity)
     CROSS JOIN LATERAL (
-      SELECT started_at FROM receipt_attempts WHERE service = ${service} AND origin = 'live'
+      SELECT started_at FROM receipt_attempts a WHERE service = ${service} AND origin = 'live'
         AND started_at > now() - make_interval(secs => w.seconds)
+        ${service === "socialdata" ? tx`AND (w.name='minute' OR ${ordinaryAttempt})` : tx``}
       ORDER BY started_at DESC OFFSET w.capacity - 1 LIMIT 1
-    ) a ORDER BY seconds DESC LIMIT 1`;
-  if (blocked) throw new BudgetExceededError(service, blocked.window, Math.max(1, blocked.seconds));
+    ) a ORDER BY seconds DESC`;
+  const longest = blocked[0];
+  if (!longest) return false;
+  const batch = scanRecovery.getStore();
+  if (batch && service === "socialdata" && (purpose === "monitor.scan" || purpose === "monitor.context")
+      && (await activeRecovery(tx))?.issuedAt === batch) {
+    const minute = blocked.find(w => w.window === "minute");
+    if (!minute) return true;
+    throw new BudgetExceededError(service, minute.window, Math.max(1, minute.seconds));
+  }
+  throw new BudgetExceededError(service, longest.window, Math.max(1, longest.seconds));
 }
 
 /**
@@ -278,24 +289,31 @@ export async function paidRequest(req: ReceiptRequest, call: (requestId?: string
       const [consumedGrant] = await tx`SELECT 1 FROM receipt_reviews WHERE evidence->'reconsideration'->'consumed'->>'receiptId'=${String(existing.id)} LIMIT 1`;
       if (consumedGrant) throw new ReceiptRecoveryStoppedError(existing.id, 'authorized generation consumed');
       if (reconsideration?.grant.consumed) throw new ReceiptRecoveryStoppedError(reconsideration.ref.receiptId, 'authorized generation consumed');
-      await checkBudget(tx, req.service);
+      // ops.recover may have reopened the parent without resolving the previous charge.
+      // Funding a scan does not authorize repeating such a request, even if ordinary slots return.
+      if (scanRecovery.getStore() && req.service === "socialdata" && (!current || current.status === "unknown")) {
+        throw new ReceiptRecoveryStoppedError(existing.id, "unresolved dispatch during monitor recovery");
+      }
+      const extra = await checkBudget(tx, req);
       const [r] = await tx<{ attempts: number }[]>`
         UPDATE receipts SET status = 'pending', attempts = attempts + 1, error = NULL,
           request_id = ${req.gatewayRequestId ?? null}, request = ${tx.json((req.requestSummary ?? {}) as never)}, retry_after=NULL, updated_at = now()
         WHERE id = ${existing.id} RETURNING attempts`;
       const attemptId = await startAttempt(tx, existing.id, r!.attempts, req, !!current?.output_retry);
+      if (extra) await spendRecovery(tx, attemptId);
       if (reconsideration) await recordReconsiderationSend(tx, reconsideration, { receiptId: existing.id, attempt: r!.attempts, requestId: req.gatewayRequestId ?? null, logicalKey });
       return { kind: "call" as const, id: existing.id, attemptId, requestId: req.gatewayRequestId, outputRetry: !!current?.output_retry, transportReplay };
     }
     if (continuationLimit !== undefined && continuationLimit < 1) throw new ReceiptRecoveryStoppedError(Number(corrections[0]?.receipt_id), 'correction generation allowance exhausted');
     if (reconsideration?.grant.consumed) throw new ReceiptRecoveryStoppedError(reconsideration.ref.receiptId, 'authorized generation consumed');
-    await checkBudget(tx, req.service);
+    const extra = await checkBudget(tx, req);
     const [row] = await tx<{ id: number }[]>`
       INSERT INTO receipts (logical_key, service, model, purpose, subject, status, request, request_id, attempts)
       VALUES (${logicalKey}, ${req.service}, ${req.model ?? null}, ${req.purpose}, ${req.subject ?? null}, 'pending',
               ${tx.json((req.requestSummary ?? {}) as never)}, ${req.gatewayRequestId ?? null}, 1)
       RETURNING id`;
     const attemptId = await startAttempt(tx, row!.id, 1, req);
+    if (extra) await spendRecovery(tx, attemptId);
     if (authorization) await recordReconsiderationSend(tx, authorization, { receiptId: row!.id, attempt: 1, requestId: req.gatewayRequestId ?? null, logicalKey });
     return { kind: "call" as const, id: row!.id, attemptId, requestId: req.gatewayRequestId, outputRetry: false };
   });

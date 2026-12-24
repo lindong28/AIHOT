@@ -4,6 +4,7 @@
 //   today  — money at risk or only the owner can act: sent at once, repeated at most daily, recovery reported.
 //   digest — follow-ups without reader impact: one 09:00 message a day, meant to be handed to the AI.
 // Delivery goes through sendAlert (ops chat, internal-chat fallback; off unless FEISHU_INTERNAL_ENABLED).
+import { ordinaryAttempt } from "../providers/monitor-allowance.ts";
 import { beijingDate, beijingTime } from "@aihot/contracts/time";
 import { sql } from "../db.ts";
 import { receiptUnknownCondition } from "../admin/runs.ts";
@@ -226,7 +227,7 @@ async function providerFindings(): Promise<Finding[]> {
   const capped = await sql<{ service: string; per_day: number; used: number }[]>`
     SELECT b.service, b.per_day, count(a.id)::int AS used FROM budgets b
     JOIN receipt_attempts a ON a.service = b.service AND a.origin = 'live' AND a.started_at > now() - interval '1 day'
-    WHERE b.per_day > 0 GROUP BY 1, 2 HAVING count(a.id) >= b.per_day`;
+    WHERE b.per_day > 0 AND ${ordinaryAttempt} GROUP BY 1, 2 HAVING count(a.id) >= b.per_day`;
   for (const c of capped) {
     out.push({
       key: `budget.day.${c.service}`,

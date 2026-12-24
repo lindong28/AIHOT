@@ -26,8 +26,23 @@ function identifier(href: string, url: string | null): string | null {
   } catch { return null; }
 }
 
+// Every source page needs the same full history aggregation for its tab. Share only live,
+// overlapping reads, like the poster renderer. Explicit as-of reads never join a live request.
+const directories = new Map<NewsScope, { now: Date; result: Promise<SourceDirectory> }>();
+const pages = new Map<string, Promise<SourcePage | null>>();
+function currentDirectory(tab: NewsScope) {
+  const pending = directories.get(tab);
+  if (pending) return pending;
+  const now = new Date();
+  const result = loadSourceDirectory(now, tab).finally(() => directories.delete(tab));
+  const read = { now, result };
+  directories.set(tab, read);
+  return read;
+}
+
 /** The registry is authoritative for active zero-item accounts; publications supply historical ones. */
-export async function loadSourceDirectory(now = new Date(), tab: NewsScope = 'all'): Promise<SourceDirectory> {
+export async function loadSourceDirectory(now?: Date, tab: NewsScope = 'all'): Promise<SourceDirectory> {
+  if (!now) return currentDirectory(tab).result;
   const where = sql`${publicWhere(now)} ${tab === 'selected' ? sql`AND p.selected` : sql``}`;
   const [registry, counts, hn] = await Promise.all([
     sql<RegistryRow[]>`SELECT s.name, ${SOURCE_HOME_PATH} AS href, s.enabled, s.icon_url,
@@ -68,9 +83,20 @@ export async function loadSourceDirectory(now = new Date(), tab: NewsScope = 'al
   return { groups };
 }
 
-export async function loadSourcePage(groupKey: string, key: string | null, tab: 'all' | 'selected', page: number, now = new Date()): Promise<SourcePage | null> {
+export async function loadSourcePage(groupKey: string, key: string | null, tab: 'all' | 'selected', page: number, now?: Date): Promise<SourcePage | null> {
   if (!GROUPS.some(([g]) => g === groupKey)) return null;
-  const directory = await loadSourceDirectory(now, tab);
+  if (now) return readPage(groupKey, key, tab, page, now, await loadSourceDirectory(now, tab));
+  const id = JSON.stringify([groupKey, key, tab, page]);
+  const pending = pages.get(id);
+  if (pending) return pending;
+  const snapshot = currentDirectory(tab);
+  const result = snapshot.result.then(directory => readPage(groupKey, key, tab, page, snapshot.now, directory))
+    .finally(() => pages.delete(id));
+  pages.set(id, result);
+  return result;
+}
+
+async function readPage(groupKey: string, key: string | null, tab: 'all' | 'selected', page: number, now: Date, directory: SourceDirectory): Promise<SourcePage | null> {
   const group = directory.groups.find(g => g.key === groupKey)!;
   const path = key ? `${group.href}/${encodeURIComponent(key)}` : group.href;
   let source = key ? group.accounts.find(a => a.href === path) : null;

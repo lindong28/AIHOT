@@ -120,12 +120,18 @@ export interface XFetch extends Omit<XRead, "tweets"> {
  * the old watermark, so nothing in between is skipped. Without a watermark (a source's very first
  * fetch) one page is read: its import is bounded anyway.
  */
-export async function readXSearch(base: string, opts: { lastId: string | null; backlog: XBacklog[]; subject: string; type?: "Latest" | "Top"; checkpoint?: XCheckpoint; purpose?: string; initialPages?: number; maxPages?: number; maxBacklogPages?: number; window?: string }): Promise<XRead> {
+export async function readXSearch(base: string, opts: { lastId: string | null; backlog: XBacklog[]; subject: string; type?: "Latest" | "Top"; checkpoint?: XCheckpoint; purpose?: string; initialPages?: number; maxPages?: number; maxBacklogPages?: number; window?: string; resumeOnly?: boolean }): Promise<XRead> {
   const { lastId } = opts;
   const backlog = opts.backlog.map((b) => ({ ...b }));
   const all: SdTweet[] = [];
   const query = lastId ? `${base} since_id:${lastId}` : base;
   let fresh = backlog.find((b) => b.query === query && !b.error);
+  // Recovery resumes the frozen searches only. A new live query on every page would consume
+  // the very allowance needed to finish the old windows.
+  if (opts.resumeOnly) {
+    fresh = backlog.find(b => !b.error);
+    if (!fresh) throw new Error("No resumable X search");
+  }
   if (!fresh) {
     fresh = { query, next: null, window: opts.window ?? windowKey(), ...(!lastId ? { initialRemaining: opts.initialPages ?? 1 } : {}) };
     backlog.push(fresh);
