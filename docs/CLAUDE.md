@@ -34,6 +34,7 @@
 | [references/20261004-wechat-colocate.md](references/20261004-wechat-colocate.md) | 开发者：Wechat2RSS 与 X ingest 同机、统一启停与迁移验收 |
 | [references/20261004-wechat-portable.md](references/20261004-wechat-portable.md) | 开发者：双仓恢复所需配置、数据库边界与外部专用探针验收 |
 | [operations/backfill.md](operations/backfill.md) | 维护者：原文审核、模型接入、有界执行与逐日进度 |
+| [long-term-goals.md](long-term-goals.md) | 维护者查看长期目标与回填前要复核的线路 |
 | [operations/content-retention.md](operations/content-retention.md) | 维护者：微信保留、其它过滤内容清除与历史候选识别 |
 | [references/20261004-content-retention.md](references/20261004-content-retention.md) | 开发者：终态清除、去重占位、热度等待与回执边界决定 |
 | [operations/receipt-recovery.md](operations/receipt-recovery.md) | 维护者与 Agent：新请求暂态自动恢复、旧异常授权重放、固定批次续跑与核账边界 |

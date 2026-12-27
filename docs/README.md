@@ -16,6 +16,7 @@
 | 清理腾讯云旧部署与历史版本 | [生产清理入口](operations/production.md#旧部署与历史版本清理)；[2026-10-17 记录](references/20261017-release-cleanup.md) |
 | 分析磁盘增长、数据保留与冷热存储 | [存储治理 spec](operations/storage.md)；[存储审计](references/20261017-storage-audit.md) |
 | 准备历史原文、执行回填并查看进度 | [历史回填](operations/backfill.md) |
+| 核对历史回填模板与线路变化 | [长期目标与跟进事项](long-term-goals.md) |
 | 私有查询、搜索与读取已保留原文 | [资料 API](private-research-api.md)；须部署并配置专用令牌后启用 |
 | 批量恢复异常付费回执、幂等续跑并自动结案 | [回执恢复](operations/receipt-recovery.md) |
 | 配置 Gateway 每次超时、退避与应用 JSON 重试 | [Gateway 接入](deploy.md#使用个人-llm-gateway) |
