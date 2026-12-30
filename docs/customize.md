@@ -1,6 +1,6 @@
 # 把它改成你的行业
 
-这份仓库默认是一个“AI 行业”的示例站：示范信源是一批公开的 AI 资讯源，精选口味是 AIHOT 在 AI 领域调了很久的那一套。要把它变成“法律热点”“HR 热点”“黄金热点”，要改的东西几乎都在 [`industry/`](../industry/) 这一个文件夹里，代码基本不用动。
+本仓包含 AI Radar 的信源和站点配置。另建行业站时，从 [industry/](../industry/) 选定需要替换的分类、来源和文案。首次启动前先检查[运行环境与采集开关](deploy.md#首次运行本仓)。
 
 如果你用 Claude Code、Codex 这类 Agent，可以把下面这段直接发给它，然后回答它的问题：
 
@@ -56,20 +56,20 @@
 
 ## 3. 信源：`industry/sources.json`
 
-这是首次启动时导入的示范信源，已经存在的不会被覆盖。上线后更常用的是后台“信源”页：能新建、试抓、调频率、看失败原因。
+[信源清单](../industry/sources.json)供初始化和补充新来源使用。已有 ID 的配置不会被重复导入覆盖。上线后在后台“信源”页新建、试抓、调整频率或查看失败原因。
 
 每个信源的关键字段：
 
 | 字段 | 含义 |
 |---|---|
-| `kind` | `rss`、`web_list`（网页列表，配选择器）、`json_list`（JSON 接口）、`x_search`（X 账号，需要 SocialData）、`mp_account`（公众号，需要极致了）、`external`（外部推送） |
+| `kind` | `rss`、`web_list`（网页列表，配选择器）、`json_list`（JSON 接口）、`x_search`（X 账号，需要 SocialData）、`mp_account`（[公众号接入方式](sources.md#mp_account)）、`external`（外部推送） |
 | `config` | 每种信源的配置，见 [信源](sources.md) |
 | `tier` | 信源分级：`T1` 官方一手、`T1_5` 官方账号与准官方、`T2` 媒体与个人、`EXCLUDE_MP` 不参与精选。不同分级的入选门槛不同 |
 | `participation_mode` | `editorial` 进精选和全部动态；`hot_signal` 只作热度证据；`isolated` 不进任何公开页面 |
 | `first_party` | 是不是当事方自己发的（官网、官方账号） |
-| `site_fulltext` | 站内能不能展示全文。**默认关**：只展示摘要和原文链接。只有来源明确允许时才打开 |
+| `site_fulltext` | 是否在站内展示全文。导入时省略此项，公众号默认开启，其余来源默认关闭。请按授权逐项核对，全文 RSS 另由 `syndicate_fulltext` 控制 |
 
-中国大陆的很多行业，一手信息在公众号上。公众号信源需要极致了（Dajiala）的 key，按请求计费，有预算熔断。
+公众号先选[接入方式](sources.md#mp_account)。使用 Wechat2RSS 时核对已有订阅和后端认证。采用 Dajiala 时需要相应的 key，并检查请求预算。
 
 ## 4. 精选标准：`industry/prompts/`
 
@@ -128,7 +128,7 @@
 
 ## 9. 模型和部署
 
-- 模型：`.env` 里的 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`，任何 OpenAI 兼容接口都行，所有步骤默认都用它。想让某一步用别家模型，见 `.env.example`。
+- 使用[个人 Gateway](deploy.md#使用个人-llm-gateway)时按部署手册配置。直接接入兼容模型的配置项见 [`.env.example`](../.env.example) 中的 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL`。
 - 部署：见 [部署](deploy.md)。
 
 ## 改完以后检查

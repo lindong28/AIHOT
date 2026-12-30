@@ -1,19 +1,38 @@
 # 部署
 
-## 用 Docker（推荐）
+## 首次运行本仓
 
-需要一台装了 Docker（带 Compose）的机器。云服务器建议至少 2 核、4 GB 内存，构建镜像时要用到。
+以下步骤从已检出的 AI Radar 仓库根目录开始，适用于独立的本机实例。已有公网实例的更新和回滚见[生产运维](operations/production.md)。先确认数据库、存储卷和端口与现有实例分开。[Compose 配置](../docker-compose.yml)默认项目名为 `aihot`，同机有其他实例时要使用独立的 Compose 项目和空闲端口。
 
-```bash
-git clone https://github.com/KKKKhazix/AIHOT.git myhot
-cd myhot
-node scripts/init-env.ts --llm-key <你的模型 API Key>
-docker compose up -d --build
+1. 先查看[信源清单](../industry/sources.json)。运行 [seed](../scripts/seed.ts) 时，每个新 ID 会写入数据库，省略 `enabled` 时默认启用。同 ID 的既有来源保持原配置。本机有 Node.js 时，可用下列命令只读核对清单中的不同 ID 数量。
+
+```sh
+node -e "console.log(new Set(require('./industry/sources.json').sources.map(s => s.id)).size)"
 ```
 
-`init-env.ts` 会生成 `.env`，填好随机密钥和管理员密码，并把密码打印一次。机器上没有 Node 的话，把 `.env.example` 复制成 `.env`，自己填 `ADMIN_PASSWORD`（至少 12 位）、`SESSION_SECRET`、`IMG_PROXY_SIGN_SECRET`、`POSTGRES_PASSWORD`（各用 `openssl rand -hex 32` 生成）和 `LLM_API_KEY`。
+2. 仅首次创建配置时，用 Node.js 24.11 或以上运行 `node scripts/init-env.ts`。它从 [环境模板](../.env.example) 生成 `.env`，在终端显示管理员密码。请在私有终端运行并妥善保存。已有 `.env` 时沿用并核对。没有 Node.js 的 Docker 主机可手动复制模板，设置 `ADMIN_PASSWORD`（至少 12 位）、`SESSION_SECRET`、`IMG_PROXY_SIGN_SECRET`、`POSTGRES_PASSWORD`，各自使用独立随机值。
+3. **启动前核对 `.env`。** 模板里的 `COLLECT_ENABLED` 和 `MODEL_CALLS_ENABLED` 默认均为 `true`。只做开发或测试时，按[开发约定](../AGENTS.md)关闭以下开关。若使用 Docker 仅在本机浏览，设置 `PORT=127.0.0.1:3000`。
 
-启动后打开 `http://服务器地址:3000`，后台在 `/admin`，用管理员密码登录，也可按下节启用 Google。第一次启动会导入示范信源，一两分钟后开始出现内容；第一次导入的一百多条资料大约半小时处理完（每条都要预筛、评分，入选的还要写标题摘要）。
+```dotenv
+COLLECT_ENABLED=false
+MODEL_CALLS_ENABLED=false
+FEISHU_CONTENT_PUSH_ENABLED=false
+FEISHU_INTERNAL_ENABLED=false
+INDEXNOW_SUBMIT_ENABLED=false
+```
+
+需要真实采集时，先在后台核对已启用来源、[来源所需授权](sources.md#六种信源)和预算，再按目标环境配置模型或[个人 Gateway](#使用个人-llm-gateway)。更改配置后按相应启动方式更新进程。启用后可能产生采集与模型费用。
+
+## 用 Docker（推荐）
+
+主机需安装 Docker 和 Compose。完成上面的准备后运行以下命令。首次启动会迁移数据库并写入种子数据。
+
+```bash
+docker compose up -d --build
+docker compose ps -a
+```
+
+检查 `setup` 是否成功退出，确认 `db`、`api`、`worker` 和 `web` 的状态。按默认端口打开 <http://localhost:3000>，从 `/admin` 登录并核对信源。关闭采集和模型调用时，空库不会自动生成新闻。已有信源记录也不能证明采集或模型处理成功。
 
 ### Google 管理员登录（可选）
 
@@ -30,8 +49,6 @@ docker compose up -d --build
 验收从 `/admin/login` 点击 Google，完成回调后进入原后台页面，确认刷新仍有会话、注销后不能访问；同时核对非名单账号拒绝。离线 `tests/google-auth.test.ts` 覆盖签名、issuer/audience/nonce、过期、重放、名单、CSRF 和旧密码登录，不能代替真实 Google 登录验收。
 
 回滚到不认识 Google 会话的旧代码前，先在同一生产数据库执行 `DELETE FROM admin_sessions WHERE auth_provider = 'google';`，再切回旧 release；否则旧代码会继续接受未过期的 Google 会话且不检查 Google 名单。新增表和列保持兼容，不删除业务数据，也不回退数据库 schema。关闭 Google 登录并撤销现有会话时，清空名单后重启 API。
-
-`docker compose` 会起五个容器：`db`（PostgreSQL 17）、`setup`（每次启动先跑数据库迁移和种子数据，然后退出）、`api`、`worker`（抓取、模型处理、定时任务）、`web`（网页）。
 
 ### 在中国大陆的服务器上
 
@@ -112,17 +129,16 @@ ORDER BY attempt;
 
 未取得金额时费用保持未知，不把 token 数当作实际账单。默认一次 Gateway HTTP 等待窗口为 160 秒，含三次 30 秒执行、两次候选等待与传输余量；窗口到期仍须查账。配置所得总窗口须低于本站回执过期阈值，具体参数校验以客户端为准。未配置 Gateway 时，原有供应商直连保留其网络行为，应用输出校验仍使用配置的生成次数上限。
 
-- **模型**：每条新资料至少预筛一次；可能入选的再评分两次，入选的还要写标题摘要、打标签、归组，另外还有日报和事件综述。我们用示范信源在本地试跑，第一次导入的 152 条资料一共用了大约 930 次模型调用。之后每天用多少，取决于你的信源每天更新多少条。后台“模型与评测”页能看到每一步的调用次数和输入输出 token 数。
-- **付费采集**（X、公众号、Jina）：按请求计费，默认不启用，填了 key 才会用。
-- 所有付费服务都有每分钟、每小时、每天的调用上限（后台“设置 → 预算”），超过就暂停，不会一夜之间刷爆账单。填 0 表示立即停用这个服务。
+- 上游示例中，首批 152 条资料约产生 930 次模型调用。本仓用量随启用的来源、更新频率、筛选和生成步骤变化。通过后台“模型与评测”查看各步骤的调用次数和输入输出 token。
+- X、Dajiala 与 Jina 按各自的接入与计费方式使用。公众号也可走 Wechat2RSS。详见[信源类型](sources.md#六种信源)。
+- 启用前在后台“设置 → 预算”核对各项服务的调用上限。实际费用还取决于响应规模和供应商的计费方式。
 
 ## 不用 Docker
 
-需要 Node.js 24.11 以上和 PostgreSQL 16 或 17。
+先完成[首次运行准备](#首次运行本仓)，再用 Node.js 24.11 或以上和 PostgreSQL 16 或 17 创建独立本机实例。下面的 `createdb` 只在数据库尚不存在时执行。
 
 ```bash
 npm ci
-node scripts/init-env.ts --llm-key <你的模型 API Key>
 createdb myhot
 ```
 
@@ -133,7 +149,7 @@ DATABASE_URL=postgres://你的用户名@127.0.0.1:5432/myhot
 API_BASE_URL=http://127.0.0.1:3001
 ```
 
-然后：
+核对 `DATABASE_URL` 指向独立数据库后，先执行迁移、写入种子和构建网页。随后在各自的终端启动 API、worker 和 Web。
 
 ```bash
 node --env-file=.env scripts/migrate.ts

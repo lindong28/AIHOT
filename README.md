@@ -14,6 +14,10 @@
 
 以下项目介绍、第一人称开源说明、截图及性能数字保留自 AIHOT 上游；其中“我”指上游作者数字生命卡兹克，不代表本仓维护者的经历。这些上游材料不作为本仓部署或 Radar 融合的验收依据。
 
+## 首次运行本仓
+
+从已检出的 AI Radar 代码进入[部署手册](docs/deploy.md#首次运行本仓)，先选隔离环境、核对信源和开关。模板默认允许采集与模型调用。下方上游说明中的 18 个示范信源、安装命令和预计处理时间仅对应上游示例。
+
 ## 服务
 
 腾讯云运行 API（后端）、Web（公开站点）、worker（采集与处理）和 PostgreSQL；生产采集与模型调用已启用。Mac Studio 的专用 launchd 隧道提供个人 Gateway 与代理出口。部署更新、起停、状态检查和回滚见[生产运维](docs/operations/production.md)，本机与 Docker 入口见[部署](docs/deploy.md)。Wechat2RSS 已与 X ingest 同机部署于腾讯云，46 个公众号按账号接入生产，通过独立 `deploy/wechat2rss/service.sh` 管理，AIHOT 在线升级不重启它；Mac mini 保留外部健康探针。固定版本部署、中央 env 配置生成、订阅恢复和专用探针安装均由 AIHOT 与 ai-agent-config 两仓维护，历史正文保存在数据库，见[公众号运维](docs/operations/wechat2rss.md)。各环境及原生运维入口见[服务清单](docs/operations/services.md)。
@@ -134,7 +138,7 @@ TODO（本仓，负责人：AIHOT 维护者）：接通新生产 worker、Gatewa
 
 需要 [Docker](https://docs.docker.com/get-docker/)，和一个 OpenAI 兼容的模型 API Key（DeepSeek、千问、智谱都可以）。
 
-下面保留上游的从零安装步骤。已经克隆本仓时，在本仓根目录从 `node scripts/init-env.ts` 开始执行，无需再次克隆上游。
+下面保留上游项目的安装示例。运行本仓请用[本仓首次运行步骤](docs/deploy.md#首次运行本仓)。
 
 ```bash
 git clone https://github.com/KKKKhazix/AIHOT.git myhot

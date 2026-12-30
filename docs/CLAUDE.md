@@ -4,6 +4,13 @@
 
 | 文件 | 读者与用途 |
 |---|---|
+| [issues/README.md](issues/README.md) | 未解决的项目问题、Harness 记录和归档 |
+| [references/20261026-runs-recovery.md](references/20261026-runs-recovery.md) | 运行失败后的人工恢复记录 |
+| [references/20261026-wechat-year-backfill.md](references/20261026-wechat-year-backfill.md) | 两个公众号的历史资料回填 |
+| [references/20261025-receipt-continuation.md](references/20261025-receipt-continuation.md) | 剩余付费回执的续跑依据 |
+| [references/20261017-old-radar-retirement.md](references/20261017-old-radar-retirement.md) | 旧 Radar 实例和数据退役 |
+| [references/20261004-wechat-sources.md](references/20261004-wechat-sources.md) | 按账号接入公众号的历史记录 |
+| [references/20261003-backfill-deepseek.md](references/20261003-backfill-deepseek.md) | 历史回填评分与理解的模型变更 |
 | [references/20261031-wechat-reading-links.md](references/20261031-wechat-reading-links.md) | 维护者：微信采集身份、验证阅读链接、私有 v2 兼容与证据导入 |
 | [references/20261012-wechat-fulltext.md](references/20261012-wechat-fulltext.md) | 维护者：公众号本站全文、历史正文修复与未恢复条目 |
 | [references/feedly-reader.md](references/feedly-reader.md) | 开发者：公开站点 Feedly 浅色有效设计、例外与核验入口 |

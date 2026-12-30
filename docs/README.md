@@ -4,7 +4,7 @@
 
 | 要做什么 | 从哪里开始 |
 |---|---|
-| 了解项目、安装并运行 | [根 README](../README.md) → [部署](deploy.md) |
+| 了解项目、安装并运行 | [根 README](../README.md) → [首次运行本仓](deploy.md#首次运行本仓) |
 | 选择或维护亮色、暗色、Feedly、GitHub 外观 | [网页外观维护](development.md#网页外观维护) |
 | 排查公众号正文缺失、恢复历史正文 | [公众号正文排障](operations/wechat2rss.md#正文展示与缺口排查) |
 | 配置站点品牌、行业和分类 | [行业定制](customize.md) |
@@ -26,4 +26,4 @@
 | 比较 AIHOT 与旧 ai-radar 的数据源、架构、算法 | [两项目对比](references/ai-radar-comparison.md) |
 | 基于 AIHOT 继续开发 AI Radar | [融合开发指南](development.md) |
 
-比较和开发资料区分“已实现”“源码快照观察”和“候选方向”；部署、信源与校准指南仍说明当前代码的操作方式。完整文件索引见 [docs/CLAUDE.md](CLAUDE.md)。
+比较和开发资料区分“已实现”“源码快照观察”和“候选方向”；部署、信源与校准指南仍说明当前代码的操作方式。查询[未解决问题与归档](issues/README.md)，或从[维护索引](CLAUDE.md)查阅各项操作说明和历史材料。

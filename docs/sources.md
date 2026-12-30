@@ -10,7 +10,7 @@
 
 部署后先运行数据库迁移，再用 `node scripts/repair-source-labels.ts` 预览已有公开投影的修复，确认输出后加 `--apply` 执行；`--json` 输出机器可读结果。脚本复用实时与 backfill 的来源生成规则，可重复运行；同步搜索、日报引用、当前热榜展示和 selected 增量更正，不重跑模型、不发送通知、不修改原始材料或公开资格。运行环境使用既有后端配置，例如腾讯云在当前 release 下执行 `/usr/local/bin/node --env-file=/home/ubuntu/aihot/shared/app.env scripts/repair-source-labels.ts --apply`。
 
-信源在后台“信源”页管理：新建、试抓一次看看抓到什么、改频率、启停、看失败原因和最近的条目。首次启动时，`industry/sources.json` 里的示范信源会被导入。
+信源在后台“信源”页管理：新建、试抓一次看看抓到什么、改频率、启停、看失败原因和最近的条目。初始化时按[仓库清单](../industry/sources.json)补充新 ID。启用前检查[采集与模型开关](deploy.md#首次运行本仓)。
 
 2026-09-30 迁移配置保留原 18 个 RSS，新增 36 个公开来源和 109 个 X 账号。Google Research、Mistral 已有 RSS，不重复加网页；Sierra 使用新发现的官方 RSS。`scripts/seed.ts` 可重跑，只添加尚不存在的来源，不覆盖后台编辑。3 个故障 RSS 的处置沿用[迁移记录](migration.md)，Mp2RSS 已明确排除；xAI 的后续 RSS 接入见下节。
 
@@ -34,7 +34,7 @@ X 使用 AIHOT 原生 SocialData，支持 `SOCIALDATA_API_KEY` 和别名 `SOCIAL
 | `web_list` | 没有 RSS 的网页列表（新闻页、博客列表、更新日志） | 写选择器；抓不到时可以经 Jina Reader 渲染（按次计费） |
 | `json_list` | 返回 JSON 的接口（GitHub Releases 等） | 写字段路径 |
 | `x_search` | X（推特）账号 | SocialData 的 key，按返回条数计费，空响应可能有最低费用；请求次数另受预算限制 |
-| `mp_account` | 微信公众号 | 极致了（Dajiala）的 key，按请求计费 |
+| `mp_account` | 微信公众号 | [Wechat2RSS 订阅或 Dajiala](#mp_account)，后者需要 key 并按请求计费 |
 | `external` | 你自己的脚本推送进来的内容 | `INGEST_TOKEN`，见下文 |
 
 每种信源认哪些配置项写在 `packages/backend/src/sources/config-keys.ts`。填了不认识的配置项，保存会被拒绝、抓取会直接失败并在后台显示原因，不会悄悄退回通用解析。

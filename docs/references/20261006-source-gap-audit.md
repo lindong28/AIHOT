@@ -10,7 +10,7 @@
 
 其余 25 个网站组存在对应站点配置；本次未逐篇验证 RSS 栏目或实时采集健康。近期观测到的两个公众号（数字生命卡兹克 biz 3223096120、可灵 AI biz 3595904568）均已接入，**这个窗口没有发现新增公众号缺口**，不代表官方所有公众号均已覆盖。
 
-Artificial Intelligence News 与 Claude YouTube 是先前迁移中已记录但未启用的来源（见 [迁移记录](../migration.md)）；此处只重新确认覆盖缺口，不沿用旧故障读数断言当前不可接。OpenMOSS 此窗口未出现，其 [已有 Issue](../issues/general.md#issue-source-20261006-openmoss) 继续保留，不在本次新增来源范围。
+Artificial Intelligence News 与 Claude YouTube 是先前迁移中已记录但未启用的来源（见 [迁移记录](../migration.md)）；此处只重新确认覆盖缺口，不沿用旧故障读数断言当前不可接。OpenMOSS 此窗口未出现，其 [已有 Issue](../issues/general.md#issue-source-20261006-openmossopenmoss-来源待接入) 继续保留，不在本次新增来源范围。
 
 本次仅查询与生成工具，没有新增来源、部署或执行 backfill。完整机器快照留在 `.data/source-gap-audit/live/`，最终分组在 `.data/source-gap-audit/final/`；以下保留可随 repo 查阅的来源表。复跑入口：[来源缺口审计](../operations/source-gap-audit.md)。
 
